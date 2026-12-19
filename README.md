@@ -223,10 +223,7 @@ a whole number of tokens, a rate limit below 1.
 This library is one piece of a multi-agent system I built, rewritten to stand on its own. The other piece
 published so far:
 
-- [vector-memory](https://github.com/zerdastudio/vector-memory): long-term memory for an agent in one SQLite file, built so it does not quietly rot.
-
-Also by me, not part of the system: [ai-csv-batch](https://github.com/zerdastudio/ai-csv-batch), every row of a CSV
-through Claude, GPT or Gemini, with retries, resume and a cost log.
+- [vector-memory](https://github.com/zerdastudio/vector-memory): long-term memory for an agent in one SQLite file.
 
 More about the system on my [GitHub profile](https://github.com/zerdastudio).
 
