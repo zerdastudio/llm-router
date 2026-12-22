@@ -3,6 +3,8 @@
 Keys are never written in the file: each provider names the environment variables that hold them. A variable
 that is missing or empty is skipped; a provider left with no keys drops out, and so do its models, from every
 chain, with a warning. A role left with no models is not registered. The warnings are on `router.warnings`.
+
+A role gives either `chain`, or `premium` and `standard` (both); `[router] grade` is the grade active at start.
 """
 from __future__ import annotations
 
@@ -12,7 +14,7 @@ import os
 import tomllib
 from typing import Mapping
 
-from .base import ModelSpec
+from .base import GRADES, ModelSpec, check_grade
 from .budget import RoleBudget
 from .limits import CircuitBreaker, KeyPool
 from .router import Router
@@ -21,6 +23,7 @@ from .transports import AnthropicTransport, OpenAICompatTransport, Transport
 log = logging.getLogger("llm_router")
 
 _PRICE_FIELDS = ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m", "reasoning_per_m")
+_ROLE_KEYS = ("chain", *GRADES, "budget_usd", "window_hours")
 
 
 def _price(name: str, value, where: str) -> float | None:
@@ -46,7 +49,8 @@ def _make_transport(name: str, conf: dict) -> Transport:
 
 def load_router(path: str, *, env: Mapping[str, str] | None = None,
                 transports: Mapping[str, Transport] | None = None, **router_kwargs) -> Router:
-    """Read `path` and return a ready Router. `transports` overrides the transport of named providers."""
+    """Read `path` and return a ready Router. `transports` overrides the transport of named providers; `grade`, if
+    given, is the grade at start instead of the file's."""
     with open(path, "rb") as f:
         conf = tomllib.load(f)
     return build_router(conf, env=os.environ if env is None else env, transports=transports or {}, **router_kwargs)
@@ -57,6 +61,9 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
     transports = dict(transports or {})
     warnings: list[str] = []
     settings = conf.get("router", {})
+    if "grades" in router_kwargs:
+        raise ValueError("the premium and standard chains come from the file's roles, not from an argument")
+    grade_arg = router_kwargs.pop("grade", None)
 
     pools: dict[str, KeyPool] = {}
     chosen_transports: dict[str, Transport] = {}
@@ -111,33 +118,58 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
         return kept
 
     fallback = usable(list(settings.get("fallback", [])), "fallback")
+    grade = check_grade(grade_arg if grade_arg is not None else settings.get("grade", "standard"))
     chains: dict[str, list[str]] = {}
+    grades: dict[str, dict[str, list[str]]] = {}
     budgets: dict[str, RoleBudget] = {}
     for role, r in conf.get("roles", {}).items():
-        chain = usable(list(r.get("chain", [])), f"role {role!r}")
-        if not chain and not fallback:
-            warnings.append(f"role {role!r}: no model left; not registered")
-            continue
+        for unknown in [k for k in r if k not in _ROLE_KEYS]:
+            warnings.append(f"role {role!r}: unknown key {unknown!r} ignored (a role knows {', '.join(_ROLE_KEYS)})")
+        given = [g for g in GRADES if g in r]
+        if given:
+            if "chain" in r:
+                raise ValueError(f"role {role!r}: give either chain or premium and standard, not both")
+            if len(given) != len(GRADES):
+                raise ValueError(f"role {role!r}: a role with grades gives both premium and standard, not only "
+                                 f"{given[0]}")
+            for g in GRADES:
+                if not r[g]:
+                    raise ValueError(f"role {role!r}: the {g} chain is written empty; name at least one model")
+            pair = {g: usable(list(r[g]), f"role {role!r} ({g})") for g in GRADES}
+            if not any(pair.values()) and not fallback:
+                warnings.append(f"role {role!r}: no model left; not registered")
+                continue
+        else:
+            chain = usable(list(r.get("chain", [])), f"role {role!r}")
+            if not chain and not fallback:
+                warnings.append(f"role {role!r}: no model left; not registered")
+                continue
         hours = r.get("window_hours", settings.get("window_hours", 24))
         window = None if not hours else float(hours) * 3600
         cap = r.get("budget_usd", settings.get("budget_usd"))
         if cap is None:
             raise ValueError(f"role {role!r}: no budget_usd (set it on the role or under [router])")
-        chains[role] = chain
+        if given:
+            grades[role] = pair
+        else:
+            chains[role] = chain
         budgets[role] = RoleBudget(cap, window)
 
-    if not chains:
+    if not chains and not grades:
         raise ValueError("no role could be registered: " + "; ".join(warnings))
+    if "grade" in settings and not grades:
+        warnings.append("[router] grade is set, but no role has premium and standard chains: it changes nothing")
 
+    for w in warnings:   # logged before the router's own, which they explain
+        log.warning(w)
     used = {models[k].provider for k in models}
     router = Router(
         models=models, chains=chains, budgets=budgets,
         pools={p: pools[p] for p in used}, transports={p: chosen_transports[p] for p in used},
         fallback=fallback, max_chain=int(settings.get("max_chain", 5)),
         breaker=CircuitBreaker(int(settings.get("breaker_threshold", 3)), float(settings.get("breaker_cooldown", 60))),
+        grades=grades, grade=grade,
         **router_kwargs,
     )
-    router.warnings = warnings
-    for w in warnings:
-        log.warning(w)
+    router.warnings = warnings + router.warnings   # the router's own (a grade chain replaced) after the loader's
     return router

@@ -6,8 +6,8 @@ import logging
 import time
 from typing import Callable, Iterable
 
-from .base import (Attempt, BudgetExhausted, ChainExhausted, ModelSpec, Response, Result, TransportError,
-                   UnknownRole, Usage)
+from .base import (GRADES, Attempt, BudgetExhausted, ChainExhausted, ModelSpec, Response, Result, TransportError,
+                   UnknownRole, Usage, check_grade)
 from .budget import RoleBudget
 from .limits import PROBE, CircuitBreaker, Clock, KeyPool
 from .pricing import cost_of, worst_case
@@ -61,6 +61,10 @@ class Router:
     A model is skipped when it fails in transit (error or timeout), when it answers with no text, or when it
     refuses; a text cut short moves on too, while another model remains. Every call reserves its worst-case cost
     against the role's cap before it is sent; every priced response is charged, the discarded ones included.
+
+    A role has either one chain (`chains`) or a premium and a standard chain (`grades`). The router serves the
+    active grade (`set_grade`), or the one a call asks for; a request reads its chain once, when it starts. A grade
+    chain left empty serves the role's other chain, and `warnings` says so.
     """
 
     def __init__(
@@ -76,14 +80,38 @@ class Router:
         breaker: CircuitBreaker | None = None,
         on_attempt: Callable[[Attempt], None] | None = None,
         clock: Clock = time.monotonic,
+        grades: dict[str, dict[str, list[str]]] | None = None,
+        grade: str = "standard",
     ):
         fallback = list(fallback)
+        grades = grades or {}
+        warnings: list[str] = []
         for role, chain in chains.items():
             if role not in budgets:
                 raise ValueError(f"role {role!r} has no budget")
             for key in list(chain) + fallback:
                 if key not in models:
                     raise ValueError(f"role {role!r} names an unknown model {key!r}")
+        served: dict[str, dict[str, str]] = {}
+        for role, pair in grades.items():
+            if role in chains:
+                raise ValueError(f"role {role!r} has both a chain and premium/standard chains; give one of the two")
+            if role not in budgets:
+                raise ValueError(f"role {role!r} has no budget")
+            if set(pair) != set(GRADES):
+                raise ValueError(f"role {role!r}: grades must give exactly a 'premium' and a 'standard' chain, "
+                                 f"not {sorted(pair)!r}")
+            for g in GRADES:
+                for key in list(pair[g]) + fallback:
+                    if key not in models:
+                        raise ValueError(f"role {role!r} ({g}) names an unknown model {key!r}")
+            served[role] = {g: g for g in GRADES}
+            if not pair["premium"] and not pair["standard"]:
+                warnings.append(f"role {role!r}: neither chain has a model; both grades serve the fallback only")
+            for g, other in (("premium", "standard"), ("standard", "premium")):
+                if not pair[g] and pair[other]:
+                    served[role][g] = other
+                    warnings.append(f"role {role!r}: the {g} chain has no model; {g} calls use the {other} chain")
         for spec in models.values():
             if spec.provider not in pools or spec.provider not in transports:
                 raise ValueError(f"model {spec.key!r}: provider {spec.provider!r} has no keys or no transport")
@@ -97,19 +125,47 @@ class Router:
         self.on_attempt = on_attempt
         self.max_chain = max_chain
         self._chains = {role: list(chain) for role, chain in chains.items()}
+        self._grades = {role: {g: list(pair[g]) for g in GRADES} for role, pair in grades.items()}
+        self._served = served
+        self._grade = check_grade(grade)
         self._fallback = fallback
         self._clock = clock
-        self.warnings: list[str] = []  # filled by the config loader: what was dropped, and why
+        # What was dropped or replaced, and why: the config loader adds its own warnings in front of these.
+        self.warnings: list[str] = warnings
+        for w in warnings:
+            log.warning(w)
 
     @property
     def roles(self) -> list[str]:
-        return list(self._chains)
+        return list(self._chains) + list(self._grades)
 
-    def chain_for(self, role: str) -> list[str]:
-        """The role's own models, then the shared fallback ones, without repeats. No filtering, no limit."""
+    @property
+    def grade(self) -> str:
+        """The active grade: what a call on a role with premium and standard chains gets, unless it asks."""
+        return self._grade
+
+    def set_grade(self, grade: str) -> None:
+        """Switch the active grade. Requests already started keep the chain they began with."""
+        self._grade = check_grade(grade)
+
+    def _resolve(self, role: str, grade: str | None) -> tuple[list[str], str | None]:
+        """The chain a request on `role` gets, and the grade that serves it (None for a role without grades)."""
+        if role in self._grades:
+            asked = self._grade if grade is None else check_grade(grade)
+            served = self._served[role][asked]
+            return list(dict.fromkeys(self._grades[role][served] + self._fallback)), served
         if role not in self._chains:
             raise UnknownRole(role)
-        return list(dict.fromkeys(self._chains[role] + self._fallback))
+        if grade is not None:
+            check_grade(grade)
+        return list(dict.fromkeys(self._chains[role] + self._fallback)), None
+
+    def chain_for(self, role: str, grade: str | None = None) -> list[str]:
+        """The role's own models, then the shared fallback ones, without repeats. No filtering, no limit.
+
+        For a role with premium and standard chains, the chain of `grade`, or of the active grade when None.
+        """
+        return self._resolve(role, grade)[0]
 
     def _record(self, attempts: list[Attempt], attempt: Attempt) -> None:
         attempts.append(attempt)
@@ -122,12 +178,14 @@ class Router:
     def _ms(self, started: float) -> int:
         return max(int((self._clock() - started) * 1000), 0)
 
-    async def complete(self, role: str, messages: list[dict], *, max_output_tokens: int | None = None) -> Result:
+    async def complete(self, role: str, messages: list[dict], *, max_output_tokens: int | None = None,
+                       grade: str | None = None) -> Result:
+        """Answer one request. `grade` picks premium or standard for this call only; the active grade stays."""
         budget = self.budgets.get(role)
-        if budget is None or role not in self._chains:
+        if budget is None or (role not in self._chains and role not in self._grades):
             raise UnknownRole(role)
 
-        full = self.chain_for(role)
+        full, served = self._resolve(role, grade)   # read once: a later set_grade does not touch this request
         verdicts = {key: self.breaker.admit(key) for key in full}
         live = [key for key in full if verdicts[key] is not None]
         selected = (live or full)[: self.max_chain]   # if every model is cooling down, try them anyway
@@ -139,7 +197,7 @@ class Router:
 
         def result(key: str, response: Response, truncated: bool) -> Result:
             return Result(text=response.text, key=key, truncated=truncated, usage=response.usage,
-                          request_cost=request_cost, role_spent=budget.spent, attempts=attempts)
+                          request_cost=request_cost, role_spent=budget.spent, attempts=attempts, grade=served)
 
         try:
             for position, key in enumerate(selected):
@@ -150,7 +208,7 @@ class Router:
                 while True:   # twice at most: the retry sets room to the ceiling, so it cannot happen again
                     def attempt(outcome: str, **kw) -> Attempt:
                         return Attempt(role=role, key=key, provider=spec.provider, model=spec.model,
-                                       outcome=outcome, **kw)
+                                       outcome=outcome, grade=served, **kw)
 
                     try:
                         reservation = budget.reserve(role, worst_case(spec, messages, room), attempts)

@@ -4,6 +4,16 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass, field
 
+# The two positions of the grade switch: a role can give one chain for each, and the router serves the active one.
+GRADES = ("premium", "standard")
+
+
+def check_grade(grade: str) -> str:
+    """Return `grade` if it is one of GRADES; raise ValueError otherwise."""
+    if grade not in GRADES:
+        raise ValueError(f"grade must be 'premium' or 'standard', not {grade!r}")
+    return grade
+
 
 @dataclass(frozen=True)
 class ModelSpec:
@@ -98,6 +108,8 @@ class Attempt:
     duration_ms: int = 0
     # How much the call cost beyond what was reserved for it (stale prices in the config); None when it fit.
     over_reserved: float | None = None
+    # The grade whose chain served this request: None for a role without premium and standard chains.
+    grade: str | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -112,6 +124,7 @@ class Result:
     request_cost: float      # every priced response of this request, discarded ones included
     role_spent: float        # the role's spending in its current window, after this request
     attempts: list[Attempt]
+    grade: str | None = None  # the grade whose chain served the request; None for a role without grades
 
 
 class RouterError(Exception):

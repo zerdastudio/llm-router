@@ -7,14 +7,16 @@
 Route LLM calls across providers from inside your own Python process: **a fallback chain per role, a spending
 cap per role (in this process, enforced by reserving each call's worst case before it is sent), rate limits per
 API key, a circuit breaker per model, and a ledger of every attempt with its cost**, the failed and discarded ones
-included.
+included. A role can also give a premium and a standard chain, and one switch moves every such role between them.
 
 Pure Python, asyncio, no required dependencies. OpenAI, Anthropic, and OpenAI-compatible APIs (OpenRouter,
 Gemini, DeepSeek, local servers) through optional SDKs.
 
-**Where it comes from.** This is the routing layer of a multi-agent system I built and have run in production
-for months, against live providers, rewritten here as a standalone library with its own test suite. Earlier
-versions lived inside that system and were never published; this standalone rewrite starts at 2.0.
+**Where it comes from.** This is the routing layer of a multi-agent architecture I built and have run in
+production for months, against live providers: [Circle Kingdom](https://github.com/zerdastudio/circle-kingdom), a
+reasoning engine, and the production system that runs the same layer. The premium/standard switch of 2.1 comes from
+there. It is rewritten here as a standalone library with its own test suite. Earlier versions lived inside that system
+and were never released as a package; this standalone rewrite starts at 2.0.
 
 ## When to use it
 
@@ -129,10 +131,11 @@ attempts cost, `unknown` counts the attempts that failed in transit, whose cost 
 
 ## How a request goes
 
-1. **The chain.** The role's models, then the shared fallback models, without repeats. Models whose breaker is
-   open are left out, unless that would leave nothing: then all are tried. After its cooldown, a model with an
-   open breaker gets one trial request, and only one, while the others keep skipping it. At most `max_chain`
-   models.
+1. **The chain.** The role's models (for a role with grades, those of the active grade or of the grade the call
+   asks for, read once when the request starts), then the shared fallback models, without repeats. Models whose
+   breaker is open are left out, unless that would leave nothing: then all are tried. After its cooldown, a model
+   with an open breaker gets one trial request, and only one, while the others keep skipping it. At most
+   `max_chain` models.
 2. **A reservation.** Before each call, its worst-case cost is held against the role's cap: the input
    (estimated generously from the characters) plus the whole output room, at the model's highest prices. The call
    is sent only if spending + what other calls in flight hold + this worst case fits under the cap. Otherwise:
@@ -186,6 +189,41 @@ What would break a request later is refused when the router is built: a model wi
 warning that the cap does not limit it), a timeout that is not positive, an output room or ceiling that is not
 a whole number of tokens, a rate limit below 1.
 
+## Premium and standard
+
+A role can give two chains instead of one, and the router serves the active grade:
+
+```toml
+[router]
+grade = "standard"                         # the grade at start; "standard" when not set
+
+[roles.review]
+premium  = ["strong", "cheap"]
+standard = ["cheap", "other-cheap"]
+budget_usd = 10.0
+```
+
+```python
+router.set_grade("premium")                                   # every role with grades, from the next request
+result = await router.complete("review", messages, grade="standard")   # this call only; the switch stays
+print(result.grade)                                           # the grade whose chain served it
+```
+
+- The grade is a choice, never a guess about how hard a request is.
+- A request reads its chain once, when it starts: a switch does not touch requests already in flight. A job made
+  of several calls that must stay on one grade passes `grade=` to each call.
+- A role with `chain` is the same in both grades, and its ledger rows have `grade` = `None`. A role gives either
+  `chain` or both `premium` and `standard`, and each grade chain names at least one model: `chain` with them, only
+  one of them, a grade chain written empty, or a grade name other than these two is refused when the router is
+  built. A key a role does not know (`Premium`, say) is ignored, with a warning in `router.warnings`.
+- A grade chain left with no model (its provider has no key) serves the role's other chain. `router.warnings`
+  says so, and the ledger rows name the chain that served, not the grade that was asked. If both are left with no
+  model, the role serves the shared fallback only, and `router.warnings` says that too.
+- The spending cap stays one per role, shared by the two grades.
+- Built by hand: `Router(..., grades={"review": {"premium": [...], "standard": [...]}}, grade="standard")`, and
+  `router.chain_for(role, grade)` shows what a request would get. `load_router(path, grade="premium")` starts on
+  that grade instead of the file's.
+
 ## Design choices
 
 - **Prices are configuration, not code.** Providers change them; a table in code goes stale without telling
@@ -220,9 +258,11 @@ a whole number of tokens, a rate limit below 1.
 
 ## Part of a larger system
 
-This library is one piece of a multi-agent system I built, rewritten to stand on its own. The other piece
+This library is one piece of a multi-agent system I built, rewritten to stand on its own. The other pieces
 published so far:
 
+- [circle-kingdom](https://github.com/zerdastudio/circle-kingdom): the reasoning engine itself. It runs its own
+  original of this layer and does not import this package.
 - [vector-memory](https://github.com/zerdastudio/vector-memory): long-term memory for an agent in one SQLite file.
 
 More about the system on my [GitHub profile](https://github.com/zerdastudio).

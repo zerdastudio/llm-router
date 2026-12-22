@@ -13,6 +13,7 @@ window_hours = 24             # 0 = one window that never reopens
 max_chain = 4                 # at most this many models per request
 breaker_threshold = 3         # failures in a row before a model is skipped...
 breaker_cooldown = 120        # ...for this many seconds
+grade = "standard"            # active grade at start for roles with premium/standard chains (router.set_grade)
 
 [providers.openai]
 transport = "openai"
@@ -60,7 +61,8 @@ output_per_m = 0.30
 chain = ["gpt-small", "claude"]
 budget_usd = 1.0
 
-[roles.review]
-chain = ["claude", "gpt-small"]
+[roles.review]                # two chains: the router serves the active grade, or the one a call asks for
+premium = ["claude", "gpt-small"]
+standard = ["gpt-small", "claude"]
 budget_usd = 10.0
 window_hours = 168
