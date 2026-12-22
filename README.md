@@ -115,7 +115,7 @@ git clone https://github.com/zerdastudio/llm-router
 cd llm-router
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest                    # 99 tests, offline, under a second
+pytest                    # 120 tests, offline, under a second (the live ones are skipped without keys)
 python examples/demo.py   # the run above
 ```
 
