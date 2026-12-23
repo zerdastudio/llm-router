@@ -18,9 +18,10 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import time
 import tomllib
-from typing import Mapping
+from typing import Iterable, Mapping
 
 from .base import GRADES, ModelSpec, check_grade
 from .budget import RoleBudget
@@ -32,6 +33,14 @@ log = logging.getLogger("llm_router")
 
 _PRICE_FIELDS = ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m", "reasoning_per_m")
 _ROLE_KEYS = ("chain", *GRADES, "budget_usd", "window_hours")
+_FILE_KEYS = ("router", "providers", "models", "roles")
+_ROUTER_KEYS = ("fallback", "budget_usd", "window_hours", "max_chain", "breaker_threshold", "breaker_cooldown", "grade")
+_PROVIDER_KEYS = ("transport", "base_url", "api_key_env", "max_tokens_param", "use_reported_cost", "rpm", "tpm", "rpd",
+                  "max_wait")
+_MODEL_KEYS = ("provider", "model", *_PRICE_FIELDS, "free", "timeout", "max_output_tokens", "output_ceiling")
+# values of another kind that say what they mean: still read so, with a warning
+_READ_AS = {"fallback": (("", []),), "chain": (("", []),), "window_hours": (("", 0),), "free": ((0, False),),
+            "use_reported_cost": ((0, False), (1, True))}
 
 
 def _price(name: str, value, where: str) -> float | None:
@@ -42,12 +51,74 @@ def _price(name: str, value, where: str) -> float | None:
     return float(value)
 
 
+def _number(value) -> float:
+    """`value` as a float; NaN, which fails every range check, when it is not a number (true and false are not). One
+    written as a string, from an environment variable say, is read as the number it is."""
+    try:
+        return math.nan if isinstance(value, bool) else float(value)
+    except (TypeError, OverflowError, ValueError):
+        return math.nan
+
+
+def _require(ok: bool, where: str, name: str, rule: str, value) -> None:
+    if not ok:
+        raise ValueError(f"{where}: {name} must be {rule}, not {value!r}")
+
+
+def _read_as(table: dict, where: str, warnings: list[str]) -> dict:
+    """`table` with the values of `_READ_AS` replaced by what they are read as."""
+    table = dict(table)
+    for name, pairs in _READ_AS.items():
+        for value, meant in pairs:
+            if type(table.get(name)) is type(value) and table[name] == value:
+                table[name] = meant
+                warnings.append(f"{where}: {name} = {value!r} is read as {meant!r}: write it so")
+                break
+    return table
+
+
+def _names(value) -> list[str] | None:
+    """The names in a list, or in another sequence of strings; None for anything else. A string alone is not a list of
+    names: it would be read letter by letter."""
+    if isinstance(value, (str, Mapping)) or not isinstance(value, Iterable):
+        return None
+    names = list(value)
+    return names if all(isinstance(name, str) for name in names) else None
+
+
+def _shown(var: str) -> str:
+    """The name of a variable that holds no key, as a message may show it: it may be the key itself, written in the
+    place of the name, so one that does not look like a name is cut."""
+    return repr(var) if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var) else f"{var[:4]!r}... (cut: is it the key itself?)"
+
+
+def _check_cap_and_window(table: dict, where: str) -> None:
+    """`budget_usd` and `window_hours` as written under [router] or on a role."""
+    cap = table.get("budget_usd")
+    _require(cap is None or isinstance(cap, (int, float)) and 0 < _number(cap) < math.inf,
+             where, "budget_usd", "a number of dollars > 0 (the cap)", cap)
+    hours = table.get("window_hours")   # 0 and false: one window that never reopens
+    _require(hours is None or hours is False or 0 <= _number(hours) < math.inf,
+             where, "window_hours", "a number of hours > 0, or 0 or false for a window that never reopens", hours)
+
+
+def _unknown_keys(table: dict, known: tuple[str, ...], where: str, what: str) -> list[str]:
+    return [f"{where}: unknown key {k!r} ignored ({what} knows {', '.join(known)})" for k in table if k not in known]
+
+
+def _model_list(value, where: str) -> list[str]:
+    names = _names(value)
+    if names is None:
+        raise ValueError(f"{where} must be a list of model names, not {value!r}")
+    return names
+
+
 def _make_transport(name: str, conf: dict) -> Transport:
     kind = conf.get("transport", "openai")
     if kind == "openai":
         return OpenAICompatTransport(
             conf.get("base_url") or None,
-            max_tokens_param=conf.get("max_tokens_param", "max_tokens"),
+            max_tokens_param=conf.get("max_tokens_param") or "max_tokens",
             use_reported_cost=bool(conf.get("use_reported_cost", False)),
         )
     if kind == "anthropic":
@@ -68,14 +139,28 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
                  **router_kwargs) -> Router:
     transports = dict(transports or {})
     warnings: list[str] = []
-    settings = conf.get("router", {})
+    settings = _read_as(conf.get("router", {}), "[router]", warnings)
     if "grades" in router_kwargs:
         raise ValueError("the premium and standard chains come from the file's roles, not from an argument")
     grade_arg = router_kwargs.pop("grade", None)
     clock = router_kwargs.setdefault("clock", time.monotonic)
+    warnings += _unknown_keys(conf, _FILE_KEYS, "configuration", "the file")
+    warnings += _unknown_keys(settings, _ROUTER_KEYS, "[router]", "it")
+    for count in ("max_chain", "breaker_threshold"):
+        value = settings.get(count, 1)
+        _require(_number(value) >= 1 and _number(value).is_integer(), "[router]", count, "an integer >= 1", value)
+    cooldown = settings.get("breaker_cooldown", 60)
+    _require(_number(cooldown) >= 0, "[router]", "breaker_cooldown", "a number of seconds >= 0", cooldown)
+    if settings.get("grade") is not None:
+        try:
+            check_grade(settings["grade"])
+        except ValueError as e:
+            raise ValueError(f"[router]: {e}") from None
 
     found: dict[str, tuple[dict, list[tuple[str, str]], tuple, float]] = {}   # provider -> its conf, keys, limits
     for name, p in conf.get("providers", {}).items():
+        p = _read_as(p, f"provider {name!r}", warnings)
+        warnings += _unknown_keys(p, _PROVIDER_KEYS, f"provider {name!r}", "a provider")
         for limit in ("rpm", "tpm", "rpd"):
             value = p.get(limit)
             if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 1):
@@ -86,15 +171,32 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
         if name not in transports and p.get("transport", "openai") not in ("openai", "anthropic"):
             raise ValueError(f"provider {name!r}: unknown transport {p.get('transport')!r} (use 'openai' or "
                              "'anthropic')")
-        names = p.get("api_key_env", [])
-        names = [names] if isinstance(names, str) else list(names)
+        where = f"provider {name!r}"   # the next checks also hold for a transport passed in, which ignores them
+        kind = p.get("transport")
+        _require(kind is None or isinstance(kind, str), where, "transport", "a string", kind)
+        url = p.get("base_url")   # or a URL object, which the SDK takes. An error says its type: it may hold a key
+        if isinstance(url, (int, float, Iterable)) and not isinstance(url, str):
+            raise ValueError(f"{where}: base_url must be a string, not a value of type {type(url).__name__}")
+        param = p.get("max_tokens_param")
+        _require(param is None or isinstance(param, str), where, "max_tokens_param", "a string", param)
+        reported = p.get("use_reported_cost")
+        _require(reported is None or isinstance(reported, bool), where, "use_reported_cost", "true or false", reported)
+        if kind == "anthropic" and name not in transports:
+            for setting in ("max_tokens_param", "use_reported_cost"):
+                if p.get(setting):
+                    warnings.append(f"{where}: {setting} does nothing with transport = 'anthropic'")
+        written = p.get("api_key_env", [])
+        names = [written] if isinstance(written, str) else _names(written)
+        if names is None:   # the value is not shown: it may hold the key itself
+            raise ValueError(f"{where}: api_key_env must be a variable name or a list of variable names, all strings, "
+                             f"not this value of type {type(written).__name__}")
         keys: list[tuple[str, str]] = []
         for var in names:
             secret = env.get(var, "").strip()   # a key copied with a newline is the same key
             if not secret:
                 if len(names) > 1:
                     state = "empty" if var in env else "missing"
-                    warnings.append(f"provider {name!r}: key variable {var!r} is {state}; skipped")
+                    warnings.append(f"provider {name!r}: key variable {_shown(var)} is {state}; skipped")
                 continue
             same = next((v for v, k in keys if k == secret), None)
             if same is not None:
@@ -103,7 +205,8 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
                 continue
             keys.append((var, secret))
         if not keys:
-            warnings.append(f"provider {name!r}: no key in {names or 'api_key_env'}; its models are skipped")
+            tried = ", ".join(map(_shown, names)) or "api_key_env"
+            warnings.append(f"provider {name!r}: no key in {tried}; its models are skipped")
             continue
         found[name] = (p, keys, (p.get("rpm"), p.get("tpm"), p.get("rpd")), float(max_wait))
 
@@ -137,12 +240,17 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
     models: dict[str, ModelSpec] = {}
     for key, m in conf.get("models", {}).items():
         where = f"model {key!r}"
+        m = _read_as(m, where, warnings)
         provider = m.get("provider")
+        warnings += _unknown_keys(m, _MODEL_KEYS, where, "a model")
+        _require(provider is None or isinstance(provider, str), where, "provider", "a provider name", provider)
         if provider not in conf.get("providers", {}):
             warnings.append(f"{where}: unknown provider {provider!r}; skipped")
             continue
         prices = {f: _price(f, m.get(f), where) for f in _PRICE_FIELDS}
-        free = m.get("free", False) is True
+        free = m.get("free")
+        _require(free is None or isinstance(free, bool), where, "free", "true or false", free)
+        free = bool(free)
         if not free and (prices["input_per_m"] is None or prices["output_per_m"] is None):
             raise ValueError(f"{where}: input_per_m and output_per_m are required (the cap reserves each call's "
                              "worst case from them); for a model that really costs nothing, write free = true")
@@ -160,6 +268,14 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
                 ignored = "; the prices written for it are ignored" if any(prices.values()) else ""
                 warnings.append(f"{where} is declared free: its calls cost $0 and the cap never limits them{ignored} "
                                 "(until its provider reports a cost: that is charged, and then the cap limits it)")
+            elif prices["input_per_m"] == 0 and prices["output_per_m"] == 0:
+                priced = [f for f in _PRICE_FIELDS if prices[f]]
+                can = (f"the cap counts only the tokens priced by {', '.join(priced)}, and a cost its provider reports"
+                       if priced else
+                       "its calls reserve and cost $0, so the cap does not limit how many are sent; it refuses "
+                       "them only once the role's spending (other models', or a cost the provider reports) has "
+                       "passed it")
+                warnings.append(f"{where}: input_per_m and output_per_m are 0 without free = true: {can}")
 
     def usable(keys: list[str], where: str) -> list[str]:
         kept = [k for k in keys if k in models]
@@ -168,17 +284,19 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
                 warnings.append(f"{where}: model {k!r} is not available; dropped")
         return kept
 
-    fallback = usable(list(settings.get("fallback", [])), "fallback")
+    fallback = usable(_model_list(settings.get("fallback", []), "[router]: fallback"), "fallback")
     grade = check_grade(grade_arg if grade_arg is not None else settings.get("grade", "standard"))
     chains: dict[str, list[str]] = {}
     grades: dict[str, dict[str, list[str]]] = {}
     budgets: dict[str, RoleBudget] = {}
     for role, r in conf.get("roles", {}).items():
-        for unknown in [k for k in r if k not in _ROLE_KEYS]:
-            warnings.append(f"role {role!r}: unknown key {unknown!r} ignored (a role knows {', '.join(_ROLE_KEYS)})")
+        r = _read_as(r, f"role {role!r}", warnings)
+        warnings += _unknown_keys(r, _ROLE_KEYS, f"role {role!r}", "a role")
         # the cap and the window are checked first, so a role left without models by a missing key is checked too
+        _check_cap_and_window(r, f"role {role!r}")
+        _check_cap_and_window({k: v for k, v in settings.items() if k not in r}, "[router]")   # the ones it inherits
         hours = r.get("window_hours", settings.get("window_hours", 24))
-        window = None if not hours else float(hours) * 3600
+        window = None if not hours or _number(hours) == 0 else float(hours) * 3600
         cap = r.get("budget_usd", settings.get("budget_usd"))
         if cap is None:
             raise ValueError(f"role {role!r}: no budget_usd (set it on the role or under [router])")
@@ -193,15 +311,16 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
             if len(given) != len(GRADES):
                 raise ValueError(f"role {role!r}: a role with grades gives both premium and standard, not only "
                                  f"{given[0]}")
+            lists = {g: _model_list(r[g], f"role {role!r}: {g}") for g in GRADES}
             for g in GRADES:
-                if not r[g]:
+                if not lists[g]:
                     raise ValueError(f"role {role!r}: the {g} chain is written empty; name at least one model")
-            pair = {g: usable(list(r[g]), f"role {role!r} ({g})") for g in GRADES}
+            pair = {g: usable(lists[g], f"role {role!r} ({g})") for g in GRADES}
             if not any(pair.values()) and not fallback:
                 warnings.append(f"role {role!r}: no model left; not registered")
                 continue
         else:
-            chain = usable(list(r.get("chain", [])), f"role {role!r}")
+            chain = usable(_model_list(r.get("chain", []), f"role {role!r}: chain"), f"role {role!r}")
             if not chain and not fallback:
                 warnings.append(f"role {role!r}: no model left; not registered")
                 continue
@@ -222,9 +341,9 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
     router = Router(
         models=models, chains=chains, budgets=budgets,
         pools={p: pools[p] for p in used}, transports={p: chosen_transports[p] for p in used},
-        fallback=fallback, max_chain=int(settings.get("max_chain", 5)),
-        breaker=CircuitBreaker(int(settings.get("breaker_threshold", 3)), float(settings.get("breaker_cooldown", 60)),
-                               clock=clock),
+        fallback=fallback, max_chain=int(_number(settings.get("max_chain", 5))),
+        breaker=CircuitBreaker(int(_number(settings.get("breaker_threshold", 3))),
+                               float(settings.get("breaker_cooldown", 60)), clock=clock),
         grades=grades, grade=grade,
         **router_kwargs,
     )

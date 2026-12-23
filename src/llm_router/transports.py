@@ -10,6 +10,7 @@ Their own automatic retries are switched off: retrying is the router's job, and 
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from dataclasses import dataclass
 from datetime import timezone
@@ -37,7 +38,8 @@ def _as_dict(obj: Any) -> dict:
 
 def _retry_after(error: Exception) -> float | None:
     """The seconds a `retry-after` header asks for. It gives them as a number or as a date (HTTP allows both), which is
-    read against the system's clock; a date already past, or a text that is neither, says nothing (None)."""
+    read against the system's clock; a date already past, a number that is negative or not finite, or a text that is
+    neither, says nothing (None)."""
     try:
         value = error.response.headers.get("retry-after")  # type: ignore[attr-defined]
     except AttributeError:
@@ -45,9 +47,11 @@ def _retry_after(error: Exception) -> float | None:
     if value is None:
         return None
     try:
-        return float(value)
+        seconds = float(value)
     except (TypeError, ValueError):
         pass
+    else:
+        return seconds if math.isfinite(seconds) and seconds >= 0 else None
     try:
         when = parsedate_to_datetime(value)
         if when.tzinfo is None:   # HTTP dates are GMT
@@ -64,6 +68,23 @@ def _status_error(error: Exception) -> TransportError | None:
     if not isinstance(status, int):
         return None
     return TransportError(f"HTTP {status}: {type(error).__name__}", status=status, retry_after=_retry_after(error))
+
+
+def _anthropic_system(messages: list[dict]) -> str | list:
+    """The system messages as the `system` parameter: one text, or, when any of them is written as blocks, a list of
+    blocks: theirs as they are (so each keeps its `cache_control`), and a text beside them made a block too."""
+    contents = [m.get("content", "") for m in messages if m.get("role") == "system"]
+    contents = [[c] if isinstance(c, dict) else c for c in contents if c is not None]   # a block on its own
+    if not any(isinstance(c, (list, tuple)) for c in contents):
+        return "\n\n".join(str(c) for c in contents)
+    blocks: list = []
+    for content in contents:
+        for block in content if isinstance(content, (list, tuple)) else [str(content)]:
+            if not isinstance(block, str):
+                blocks.append(block)
+            elif block.strip():   # the API refuses a blank text block
+                blocks.append({"type": "text", "text": block})
+    return blocks
 
 
 class OpenAICompatTransport:
@@ -139,7 +160,7 @@ class AnthropicTransport:
         return self._clients[api_key]
 
     async def __call__(self, spec: ModelSpec, api_key: str, messages: list[dict], max_output_tokens: int) -> Response:
-        system = "\n\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
+        system = _anthropic_system(messages)
         rest = [m for m in messages if m.get("role") != "system"]
         kwargs = {"system": system} if system else {}
         try:

@@ -37,7 +37,7 @@ async def summarize(text: str) -> str | None:
     try:
         result = await router.complete("summarize", [{"role": "user", "content": f"Summarize: {text}"}])
     except BudgetExhausted as e:       # the next call would not fit under the role's cap; it was not sent
-        print(e)                       # what was spent, what the next call needed, when the window resets
+        print(e)                       # what was spent, what the next call needed, when a running window resets
         return None
     except ChainExhausted as e:        # every model failed; e.attempts says how
         print([(a.key, a.outcome) for a in e.attempts])
@@ -115,7 +115,7 @@ git clone https://github.com/zerdastudio/llm-router
 cd llm-router
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest                    # 266 tests, offline, in about a second (the live ones are skipped without keys)
+pytest                    # 490 tests, offline, in about a second (the live ones are skipped without keys)
 python examples/demo.py   # the run above
 ```
 
@@ -127,32 +127,38 @@ export OPENAI_API_KEY=...   ANTHROPIC_API_KEY=...
 ```
 
 Then `python -m llm_router.ledger attempts.jsonl` prints the per-model table: `known $` is what the priced
-attempts cost, `unknown` counts the attempts that failed in transit, whose cost nobody knows.
+attempts cost, `unknown` counts the attempts that failed in transit, whose cost nobody knows. A line that cannot be
+read, such as one cut short when the process died while writing it, is left out, with a warning that names it.
 
 ## How a request goes
 
 1. **The chain.** The role's models (for a role with grades, those of the active grade or of the grade the call asks
    for, read once when the request starts), then the shared fallback models, without repeats. Models whose breaker is
    open are skipped; if all of them are open when the request starts, all are tried, the one on trial too. After its
-   cooldown, a model with an open breaker gets one trial request, and only one, while the others keep skipping it. The
+   cooldown, a model with an open breaker gets one trial request, and only one, while the others keep skipping it. If
+   the trial fails, the breaker opens again for a whole cooldown; no other failure moves the end of a cooldown. The
    breaker is read when a model's turn comes, and again when its key is there, just before the call: a model that
    opens in the meantime is skipped, and one whose cooldown ends in the meantime is tried. At most `max_chain` models
-   are called; one skipped on the way, or left without a free key, takes no place. A model skipped after the wait for
-   its own key is tried after all, in chain order and if the cap allows it, when the request would otherwise end
-   without having called any. A retry with more room (step 5) goes ahead even if the breaker opened meanwhile: its
-   first try is already paid.
+   are called; one skipped on the way, or left without a free key, takes no place. When the request would otherwise
+   end without having called any, for lack of a key or because of the cap, the models skipped after the wait for their
+   own key are tried after all, each if the cap allows it; and then, if the cap refused nobody, the ones that were
+   open at their turn, in chain order. A call sent this way after the cooldown has ended is the trial. A retry with
+   more room (step 5) goes ahead even if the breaker opened meanwhile: its first try is already paid.
 2. **A reservation.** Before each call, its worst-case cost is held against the role's cap: the input (estimated
    generously from the characters) plus the whole output room, at the model's highest prices. The call is sent only if
    spending + what other calls in flight hold + this worst case fits under the cap, with a tolerance of a billionth of
-   the cap, so that calls that fill it exactly fit. A model declared `free` is never refused, but it is
-   not reached when the cap stops the request at a paid model before it. Otherwise:
-   `BudgetExhausted`, with the attempts made so far (or the truncated text kept so far, if there is one).
+   the cap, so that calls that fill it exactly fit. The cap ends the walk: the models after the one it refuses are not
+   tried, not even one declared `free`, which is never refused itself. (Among skipped models tried after all, the ones
+   that do not fit are passed over.) The request then ends with `BudgetExhausted`, with the attempts made so far, or
+   with the truncated text kept so far, if there is one.
 3. **A key.** For each model, a key of its provider that is not cooling down and has room in its
    requests-per-minute, tokens-per-minute and requests-per-day buckets. Keys are used in turn. If none is free,
    the router waits for the next refill when it is close (`max_wait`), and otherwise skips the model.
-4. **The call**, with a timeout. An error or a timeout moves on to the next model, and frees the reservation.
-   A 429, or any 5xx except 501, also puts that key on a cooldown (the provider's `retry-after`, when it sends
-   one, in seconds or as a date). A cancelled request is written to the ledger before the cancellation goes on; a
+4. **The call**, with a timeout. An error or a timeout moves on to the next model, and frees the reservation. A 429,
+   or any 5xx except 501, also puts that key on a cooldown (the provider's `retry-after`, when it sends one, in
+   seconds or as a date; one that is not a finite number of seconds, zero or more, counts as not sent). Only a 5xx of
+   a model tried while its breaker is open, because the others had no free key, leaves the key alone if a model whose
+   breaker is not open uses it too. A cancelled request is written to the ledger before the cancellation goes on; a
    cancellation inside the transport, when nobody cancelled the request, is an error of that model like any other.
 5. **The answer.** It replaces the reservation with its real cost. An answer that is not a `Response` counts as
    a failure of that model; one without usage, or with a usage block that has no token count in it, is priced at
@@ -161,8 +167,9 @@ attempts cost, `unknown` counts the attempts that failed in transit, whose cost 
      answer, it ends a run of failures). A reply stopped by the provider's content filter is a refusal too, and the
      text it had written is dropped;
    - an answer the provider ended with an error moves on, and counts as a failure of the model;
-   - no visible text moves on; if the model spent all its output room thinking, it first gets one retry with more
-     room, up to `output_ceiling`;
+   - no visible text moves on, and counts as a failure of the model; if the model spent all its output room thinking,
+     it first gets one retry with more room, up to `output_ceiling`. The two count as one failure at most, and as one
+     also when the retry cannot be made (no free key, no room under the cap) or the request is cancelled before it ends;
    - a text cut short moves on while another model remains, and is kept: if nothing better comes (the last
      model's text cut short too is not better), it is returned with `truncated=True`;
    - anything else is the answer.
@@ -199,11 +206,16 @@ the same key in two variables, or in two providers (one OpenAI key with two `max
 set of buckets, with the strictest of the limits written for it, and `router.warnings` says so.
 
 What would break a request later is refused when the router is built: a model without `input_per_m` and `output_per_m`
-(the reservation needs them; a model that really costs nothing says `free = true`, and gets a warning that the cap
-does not limit it: any price written for it is ignored), a role without a valid cap and window, a timeout that is not
+(the reservation needs them; a model that really costs nothing says `free = true`, and gets a warning that the cap does
+not limit it: any price written for it is ignored), a role without a valid cap and window, a timeout that is not
 positive, an output room or ceiling that is not a whole number of tokens, a rate limit below 1. Also for a provider
-whose key is not set yet. Prices of 0 and 0 without `free` are accepted as they are, with no warning: those calls are
-priced at $0, and they still need room under the cap.
+whose key is not set yet. So is a value that would be read as something else: `free` and `use_reported_cost` are `true`
+or `false`, `max_chain` and `breaker_threshold` whole numbers of at least 1, `breaker_cooldown` a number of seconds of
+at least 0. These last three and `window_hours` may also be written as strings (`"24"`), as an environment variable
+gives them. `window_hours = 0` (or `false`) is one window that never reopens. Prices of 0 and 0 without `free` are
+accepted, and `router.warnings` says what the cap can do for that model: with no other price, its calls are priced at
+$0, and they are refused only once the role's spending has passed the cap. A setting or table the loader does not know
+is ignored, and `router.warnings` names it.
 
 `free` is what you wrote; a cost the provider reports (`use_reported_cost`) is what happened, and it wins. At the first
 one above zero the cost is charged, a warning is logged, and from then on that model is not free for this `Router`, in
@@ -277,15 +289,18 @@ print(result.grade)                                           # the grade whose 
   (`over_reserved`). A small cap with a large output room refuses everything: the error says how
   much the next call would need.
 - Calls that fail in transit are not charged (their cost is unknown, and the ledger says so). So the cap does not
-  stop a provider that keeps failing; the breaker slows it down, and once every model is open they are tried
-  anyway, because a request with no model to try can only fail.
-- Cache writes reported by an OpenAI-compatible endpoint are priced as plain input: the recorded cost uses
-  `cache_write_per_m` only for Anthropic's format (the reservation counts it for every model), so on those tokens the
-  recorded cost can be below the real one, unless the endpoint reports the cost itself (`use_reported_cost`).
-- A misspelt setting of a provider, of a model or under `[router]` is ignored without a warning, the optional prices
-  and `window_hours` included: check the names. (A misspelt key of a role gets a warning.)
-- The defects known and still open in 2.1.1, set for 2.1.2, are described in
-  [this review of the release](https://github.com/zerdastudio/ai-agent-review-case-studies/blob/main/part-5-eighteen-reviews-before-a-release.md#the-13-left-open).
+  stop a provider that keeps failing; the breaker slows it down, and once every model is open, or the others have no
+  free key, they are tried anyway, because a request with no model to try can only fail.
+- Cache writes are priced with `cache_write_per_m` when they are reported as Anthropic does, or, by an
+  OpenAI-compatible endpoint, as `cache_write_tokens` in `prompt_tokens_details`. Under another name, or for a model
+  without `cache_write_per_m` (then with a warning, once), they are priced as plain input, unless the endpoint reports
+  the cost itself (`use_reported_cost`). There is one price for them: a provider that charges more to keep them longer
+  is priced at that one.
+- Any success of a model closes its breaker, also one that comes late, from a call sent before the breaker opened.
+- A request that holds a model's trial does not read the breaker again when its key is there. If, during that wait, a
+  late success closed the breaker and a late failure opened it again, the call goes out all the same.
+- The rate limiter and the reservation measure a message written as blocks by its length as Python prints it, so they
+  count more than its text: such a call can wait, or be refused by the cap, a little early.
 - Token counts for the rate limiter are estimated (about four characters a token) before the call.
 - Text only: no streaming, no tool calls, no structured-output validation.
 - The test suite runs offline: in CI the transports run against stand-in SDK clients. The live check is

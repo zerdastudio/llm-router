@@ -149,14 +149,21 @@ class BudgetExhausted(RouterError, PermissionError):
     """The worst case of the next call does not fit in what the role has left. That call was not sent.
 
     `attempts` lists what this request did before it stopped (empty when it stopped before the first call).
+    `resets_in` is None when no window is running; `window_s`, the length of the role's window (None: it has none),
+    tells the text whether one can still start.
     """
 
     def __init__(self, role: str, spent: float, cap: float, resets_in: float | None, *, needed: float = 0.0,
-                 reserved: float = 0.0, attempts: list | None = None):
-        when = "never" if resets_in is None else f"in {resets_in:.0f}s"
+                 reserved: float = 0.0, attempts: list | None = None, window_s: float | None = None):
+        if resets_in is not None:
+            reset = f"the window resets in {resets_in:.0f}s"
+        elif window_s is None:
+            reset = "the window resets never"
+        else:
+            reset = "no window is running: the next one starts with the next call accepted"
         held = f", ${reserved:.4f} held by requests in flight" if reserved else ""
         super().__init__(f"role {role!r} spent ${spent:.4f} of ${cap:.4f}{held}; the next call may cost up to "
-                         f"${needed:.4f}; the window resets {when}")
+                         f"${needed:.4f}; {reset}")
         self.role, self.spent, self.cap, self.resets_in = role, spent, cap, resets_in
         self.needed, self.reserved = needed, reserved
         self.attempts = attempts or []

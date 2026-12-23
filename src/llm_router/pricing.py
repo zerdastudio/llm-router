@@ -91,6 +91,10 @@ def has_counts(u: dict, paths: tuple[tuple[str, ...], ...]) -> bool:
     return False
 
 
+def _table(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
 def readable(usage: Usage) -> tuple[Usage, list[str]]:
     """`usage` with every field a number, and the names of the fields that were not one (read as zero)."""
     counts, bad = {}, []
@@ -111,18 +115,24 @@ def usage_from_openai(u: dict | None) -> Usage:
     `completion_tokens` normally includes the reasoning tokens reported in `completion_tokens_details`. Some
     compatible endpoints leave them out, and some report thinking only in `total_tokens`: the total tells. What it
     has over prompt + completion was billed outside `completion_tokens`, and is counted as reasoning.
+
+    `prompt_tokens` includes the tokens read from the cache and written to it (`cached_tokens` and
+    `cache_write_tokens` in `prompt_tokens_details`). Neither can take more of the prompt than is left.
     """
     if not u:
         return Usage()
     prompt = _int(u.get("prompt_tokens"))
     completion = _int(u.get("completion_tokens"))
     total = _int(u.get("total_tokens"))
-    cached = min(_int((u.get("prompt_tokens_details") or {}).get("cached_tokens")), prompt)
-    reasoning = _int((u.get("completion_tokens_details") or {}).get("reasoning_tokens"))
+    details = _table(u.get("prompt_tokens_details"))
+    cached = min(_int(details.get("cached_tokens")), prompt)
+    written = min(_int(details.get("cache_write_tokens")), prompt - cached)
+    reasoning = _int(_table(u.get("completion_tokens_details")).get("reasoning_tokens"))
     outside = max(total - prompt - completion, 0)
     reasoning = max(reasoning, outside)
     visible = max(completion + outside - reasoning, 0)
-    return Usage(input=prompt - cached, cache_read=cached, output=visible, reasoning=reasoning)
+    return Usage(input=prompt - cached - written, cache_read=cached, cache_write=written, output=visible,
+                 reasoning=reasoning)
 
 
 def usage_from_anthropic(u: dict | None) -> Usage:

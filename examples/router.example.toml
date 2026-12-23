@@ -40,6 +40,7 @@ model = "gpt-4o-mini"
 input_per_m = 0.15
 output_per_m = 0.60
 cache_read_per_m = 0.075
+# cache_write_per_m = 0.19    # set it if the price list has one: recent models write to the cache by themselves
 
 [models.claude]
 provider = "anthropic"

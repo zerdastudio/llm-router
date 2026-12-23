@@ -178,6 +178,8 @@ class CircuitBreaker:
     `admit(key, until_done=True)`, as the Router takes it: then it is held until its verdict or `done`, however
     long the call lasts. Each probe has a number (`probe_id`): `done`, `success` and `failure` given that number
     touch that probe only, never one another request holds (`NO_PROBE` is the number of a request that holds none).
+    While the breaker is open, a failure given a number restarts the cooldown only when it is the verdict of the
+    trial of this opening: one from any other call is counted, and leaves the end of the cooldown where it was.
     """
 
     def __init__(self, threshold: int = 3, cooldown: float = 60.0, clock: Clock = time.monotonic):
@@ -226,10 +228,15 @@ class CircuitBreaker:
             self._probing.pop(key, None)
 
     def failure(self, key: str, probe: int | None = None) -> None:
-        """A failed call. With `probe`, a trial another request holds is left to it."""
+        """A failed call. With `probe`, a trial another request holds is left to it, and so is the cooldown."""
+        trial, opened = self._probing.get(key), self._opened_at.get(key)
+        # already open, and not by leave of a trial given since: a call sent before it opened, or one sent anyway
+        # because every model was open. A failure without a number may be the trial's: it restarts the cooldown
+        stray = (probe is not None and opened is not None
+                 and not (trial is not None and trial[1] == probe and trial[0] > opened))
         self.done(key, probe)
         self._failures[key] = self._failures.get(key, 0) + 1
-        if self._failures[key] >= self.threshold:
+        if self._failures[key] >= self.threshold and not stray:
             self._opened_at[key] = self._clock()
 
     def success(self, key: str, probe: int | None = None) -> None:

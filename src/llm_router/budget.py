@@ -86,7 +86,7 @@ class RoleBudget:
         # a sum that fills the cap exactly fits: the tolerance is a billionth of the cap
         if not free and self.spent + self.reserved + amount > self.cap * (1 + 1e-9):
             raise BudgetExhausted(role, self.spent, self.cap, self.resets_in(), needed=amount,
-                                  reserved=self.reserved, attempts=attempts)
+                                  reserved=self.reserved, attempts=attempts, window_s=self.window_s)
         if self._start is None:
             self._start = self._clock()
         self.reserved += amount

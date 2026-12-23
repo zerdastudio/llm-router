@@ -1,5 +1,64 @@
 # Changelog
 
+## 2.1.2 (December 2026)
+
+- A model priced 0 and 0 without `free = true` is still accepted, and `router.warnings` now says what the cap can and
+  cannot do for it.
+- A setting the loader does not know, under `[router]`, a provider or a model, and a top-level table or key it does not
+  know, is still ignored, and `router.warnings` now names it, as it does for a role.
+- **A list of models written as a string is refused.** `chain`, `premium`, `standard` and `[router] fallback` were read
+  letter by letter; now a string, a table, or a list that holds something else than names raises `ValueError`.
+- **A value of the wrong kind that was read as something else is refused**, with a `ValueError` that names the table,
+  the key and the value. Among them: `window_hours = true` made the cap reopen every hour, `use_reported_cost = "false"`
+  turned the reported costs on, `free = 1` or `"true"` left the model not free, `max_chain = 2.9` was read as 2, and a
+  `breaker_cooldown` below 0 or `nan` let an open breaker try its model again at once. The same goes for a `base_url` or
+  a `max_tokens_param` that is not a string, and a list of variable names that holds something else.
+- A value of another kind that says what it means is still read so. `fallback = ""` or `chain = ""` (none),
+  `window_hours = ""` (one window that never reopens), `free = 0` and `use_reported_cost = 0` or `1` get a warning that
+  says how to write them; a number written as a string (`window_hours = "24"`) is read as that number where it was.
+- `[router]` `grade` is checked also when the `grade` argument overrides it.
+- **A key written in `api_key_env` in place of its variable's name was shown whole** in a warning, and so in the log. A
+  name that does not look like one is now cut to its first four characters.
+- `use_reported_cost` and `max_tokens_param` on a provider with `transport = "anthropic"` do nothing, and
+  `router.warnings` now says so.
+- The ledger table (`python -m llm_router.ledger`) no longer cuts names at 34 characters, so two models with long
+  names are no longer printed as one: the name column is as wide as the longest name.
+- A row written after a ledger line cut short (the process died, or the disk filled, while writing) starts on a new
+  line, so only the torn line is lost. `summarize()`, and the table, leave out a line they cannot read as an attempt,
+  with a warning that names it, instead of raising.
+- `BudgetExhausted` no longer says that a budget with a window "resets never" when no window is running: it says that
+  the next one starts with the next call accepted. It takes the new optional argument `window_s`.
+- **A late failure no longer restarts the cooldown.** A call sent before the breaker opened, and failing after, moved
+  the end of the cooldown: the model waited up to twice as long for its trial. Now only the failed trial of this
+  opening opens the breaker again, for a whole cooldown. A call sent to an open model because no other could be called
+  does not move the end either; one that leaves after the cooldown has ended is the trial, if nobody else holds it.
+  `CircuitBreaker.failure(key)` without a trial's number restarts the cooldown, as before.
+- When a request would end without having called any model because the ones in service have no free key, the models it
+  had skipped because their breaker was open are tried after all, as they already were when every model is open. As soon
+  as one model in service has been called, they stay skipped. The cap still ends the walk. A 5xx of such a model does
+  not rest its key when a model in service uses it too: that model is down, and the key still serves.
+- Among the models tried after all, one that does not fit under the cap is passed over, and the next is tried. The
+  request used to end at the first.
+- A call that fills its reservation exactly is no longer recorded as past it, with a warning, over a float remainder.
+  An excess of one token still is, however small the call.
+- An empty answer whose retry with more room cannot be made (no free key, no room under the cap), or is cut off when
+  the request is cancelled, counts as one failure of the model. It gave the breaker no verdict. A retry that is made
+  still counts once.
+- **A system message written as text blocks reached Anthropic as Python source.** The list was turned into a string,
+  brackets and quotes included. Now the blocks are sent as blocks, each with its `cache_control`, and a system message
+  given as a string beside them becomes a text block; so do strings inside a list, and a block on its own is taken as a
+  list of one. A system message with `content` `None` is left out, instead of being sent as the word "None".
+- **Cache writes of an OpenAI-compatible endpoint were priced as plain input.** `cache_write_tokens` in
+  `prompt_tokens_details` is now counted in `Usage.cache_write` and priced with `cache_write_per_m` (the input price
+  when the model has none). Cache reads and writes together are never more than the prompt. A model of that format with
+  a `cache_write_per_m` above its input price now records, and charges to the cap, a higher cost than before. A model
+  that writes to the cache and has no `cache_write_per_m` gets a warning, once: OpenAI's recent models write to it by
+  themselves, at more than the input price.
+- An answer whose usage details are not a table is no longer lost: the details are left out, and the rest is priced.
+- **A `retry-after` of NaN left the key with no rest.** A `retry-after` that is not a finite number of seconds, zero or
+  more, now counts as not given, whether it comes from the header or from a transport of your own: the key rests as it
+  does without it. An infinite one no longer rests the key for good, and a negative one no longer cancels the rest.
+
 ## 2.1.1 (December 2026)
 
 Fixes from reviews of 2.1.0; each one has a test that fails on 2.1.0.

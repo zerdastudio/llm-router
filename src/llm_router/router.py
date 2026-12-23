@@ -4,6 +4,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import math
+import numbers
+import sys
 import time
 from dataclasses import replace
 from typing import Callable, Iterable
@@ -26,6 +29,11 @@ def cooldown_for(status: int | None) -> float | None:
     if status is not None and 500 <= status <= 599 and status != 501:
         return 10.0
     return None
+
+
+def _usable_wait(seconds) -> bool:
+    """A retry-after the router follows: a finite number of seconds, zero or more."""
+    return isinstance(seconds, numbers.Real) and not isinstance(seconds, bool) and 0 <= seconds <= sys.float_info.max
 
 
 def estimate_tokens(messages: list[dict], room: int) -> int:
@@ -142,6 +150,7 @@ class Router:
         self._fallback = fallback
         self._clock = clock
         self._billed: set[str] = set()   # models declared free whose provider reported a cost: free no more
+        self._unpriced: set[str] = set()   # models that wrote to the cache with no price for it: said once each
         # What was dropped or replaced, and why: the config loader adds its own warnings in front of these.
         self.warnings: list[str] = warnings
         for w in warnings:
@@ -187,6 +196,11 @@ class Router:
             except Exception as e:  # a broken ledger must not break the request
                 log.warning("on_attempt callback failed: %s", _describe(e))
 
+    def _in_service_on(self, cred, but: str) -> bool:
+        """Whether a model other than `but`, of any role, uses this key and its breaker is not open."""
+        return any(cred is c for key, spec in self.models.items() if key != but and self.breaker.peek(key) is not None
+                   for c in self.pools[spec.provider].credentials)
+
     def _spec(self, key: str) -> ModelSpec:
         """The model, without its `free` once its provider has reported a cost for it."""
         spec = self.models[key]
@@ -223,23 +237,32 @@ class Router:
         try:
             called = 0   # at most max_chain models are called; one skipped, or without a free key, takes no place
             ahead = list(candidates)     # the models whose turn has not come yet
-            refused: BudgetExhausted | None = None   # the cap stopped the request with a model still put off
+            refused: BudgetExhausted | None = None   # the cap stopped the walk with a model put off still to try
             put_off: list[str] = []      # skipped because the breaker opened during the wait for their key
+            skipped: list[str] = []      # skipped because the breaker was open at their turn
+            again = False                # the walk is on the models it had skipped...
+            were_open = False            # ...and on the ones that were open at their turn
             while called < self.max_chain:
                 if not ahead:
-                    if called or not put_off:
+                    if called or not (put_off or skipped):
                         break
-                    ahead, put_off, forced = put_off, [], True   # nothing was called: try those, rather than nothing
+                    # nothing was called: try those, rather than nothing. First the ones put off, in service when their
+                    # turn came; the others only if none of those could be called
+                    were_open = not put_off
+                    ahead, put_off, skipped = (put_off, [], skipped) if put_off else (skipped, [], [])
+                    again = forced = True
                 key = ahead.pop(0)
                 # the breaker is read now, not when the request started: it may have opened, or its cooldown ended,
                 # while the request was on an earlier model. The one trial is taken here, held until the request
                 # ends with it
                 verdict = self.breaker.admit(key, until_done=True)
                 if verdict is None and not forced:   # open, or another request is trying it: skip it
+                    skipped.append(key)
                     continue
                 if verdict == PROBE:
                     probes[key] = self.breaker.probe_id(key)
                 sent = False
+                owed = False   # an empty answer has no verdict yet: its retry gives it, or it counts as a failure
                 spec = self._spec(key)
                 mine = probes.get(key, NO_PROBE)   # the breaker's verdicts below touch this request's trial only
                 room = max_output_tokens or spec.max_output_tokens
@@ -257,11 +280,19 @@ class Router:
                         else:
                             reservation = budget.reserve(role, worst_case(spec, messages, room), attempts)
                     except BudgetExhausted as e:
+                        if owed:   # no retry after the empty answer: that answer is the model's verdict
+                            self.breaker.failure(key, mine)
+                        if again:   # tried after all: it is passed over
+                            if not were_open:   # it was in service at its turn, so the cap is why the request ends
+                                refused, skipped = refused or e, []
+                            break
                         if saved is not None:
                             return result(*saved, truncated=True)
-                        if not put_off:
+                        if called or not put_off:
                             raise
-                        refused, ahead = e, []   # the walk ends here, but if nothing was called a model put off may fit
+                        # the walk ends here, but a model put off may fit. Not one that was open at its turn: a full cap
+                        # lasts hours, and each request would wait for a model that is down
+                        refused, ahead, skipped = e, [], []
                         break
                     try:
                         pool = self.pools[spec.provider]
@@ -269,19 +300,24 @@ class Router:
                         try:
                             cred = await pool.acquire(tokens)
                         except asyncio.CancelledError:   # nothing was sent: the attempt cost nothing
+                            if owed:   # as above
+                                self.breaker.failure(key, mine)
                             self._record(attempts, attempt("cancelled", error="cancelled while waiting for a key"))
                             raise
                         if cred is None:
+                            if owed:   # as above
+                                self.breaker.failure(key, mine)
                             self._record(attempts, attempt("no_capacity", error="no key free within the wait limit"))
                             break
 
                         if spec.free and key in self._billed:   # billed during the wait: this call asks the cap too
                             pool.give_back(cred, tokens)
                             continue
-                        if key not in probes and not forced:   # it may have opened during the wait for the key
+                        if key not in probes:   # it may have opened, or its cooldown ended, in the wait for the key
                             verdict = self.breaker.admit(key, until_done=True)
-                            if verdict is None and not sent:   # skipped after all: the key gets its room back. A
-                                # retry with more room goes ahead: its first try is paid, and nobody would resume it
+                            if verdict is None and not (sent or forced):   # skipped after all: the key gets its room
+                                # back. A retry with more room goes ahead: its first try is paid, and nobody would
+                                # resume it
                                 pool.give_back(cred, tokens)
                                 put_off.append(key)
                                 break
@@ -297,6 +333,8 @@ class Router:
                                 _call(self.transports[spec.provider], spec, cred.secret, messages, room),
                                 spec.timeout)
                         except asyncio.CancelledError:
+                            if owed:   # as above; a first try cancelled gives no verdict
+                                self.breaker.failure(key, mine)
                             self._record(attempts, attempt("cancelled", error="cancelled while the call was in flight",
                                                            duration_ms=self._ms(started), **failed))
                             raise
@@ -307,8 +345,10 @@ class Router:
                             break
                         except TransportError as e:
                             rest = cooldown_for(e.status)
+                            if were_open and key not in probes and e.status != 429 and self._in_service_on(cred, key):
+                                rest = None   # that model is down, as was known, and the key serves another
                             if rest is not None:
-                                pool.cooldown(cred, e.retry_after if e.retry_after is not None else rest)
+                                pool.cooldown(cred, e.retry_after if _usable_wait(e.retry_after) else rest)
                             self.breaker.failure(key, mine)
                             self._record(attempts, attempt("http_error", error=_describe(e),
                                                            duration_ms=self._ms(started), **failed))
@@ -334,7 +374,17 @@ class Router:
                         if unread:
                             log.warning("%s: usage with no valid count for %s; read as zero", key, ", ".join(unread))
                         cost = cost_of(spec, response)
-                        over = cost - reservation.amount if cost > reservation.amount else None
+                        if (response.usage.cache_write and spec.cache_write_per_m is None and not spec.free
+                                and not valid_reported(response.reported_cost) and key not in self._unpriced):
+                            self._unpriced.add(key)
+                            log.warning("%s wrote %s tokens to the cache and has no cache_write_per_m: they are priced "
+                                        "as plain input, and providers often charge more", key,
+                                        response.usage.cache_write)
+                        # the same tokens summed in another order differ by a float remainder, about 1e-16 of the sum:
+                        # that is no excess. The tolerance is relative, so one token too many shows on any call
+                        over = cost - reservation.amount
+                        if over <= 0 or math.isclose(cost, reservation.amount, rel_tol=1e-12):
+                            over = None
                         if spec.free and cost > 0:
                             if key not in self._billed:
                                 self._billed.add(key)
@@ -366,7 +416,7 @@ class Router:
                             ceiling = spec.output_ceiling
                             if response.finish == "length" and thought and ceiling and room < ceiling:
                                 self._record(attempts, attempt("retry_more_room", **done))
-                                room = ceiling
+                                room, owed = ceiling, True
                                 continue
                             self.breaker.failure(key, mine)
                             self._record(attempts, attempt("empty", **done))
@@ -396,9 +446,10 @@ class Router:
 
         if saved is not None:
             return result(*saved, truncated=True)
-        if refused is not None:   # the models put off gave no answer: the cap is why the walk stopped
-            raise BudgetExhausted(role, budget.spent, budget.cap, budget.resets_in(), needed=refused.needed,
-                                  reserved=budget.reserved, attempts=attempts)
+        if refused is not None:   # the ones put off gave no answer: the cap is why the walk stopped. The numbers are
+            # those of the refusal: what other requests held then may have come back since
+            raise BudgetExhausted(role, refused.spent, budget.cap, budget.resets_in(), needed=refused.needed,
+                                  reserved=refused.reserved, attempts=attempts, window_s=budget.window_s)
         raise ChainExhausted(role, attempts)
 
 
