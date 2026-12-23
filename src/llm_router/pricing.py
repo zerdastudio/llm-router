@@ -5,6 +5,7 @@ Prices are configuration, never built in: providers change them, and a price tab
 from __future__ import annotations
 
 import math
+from dataclasses import fields
 
 from .base import ModelSpec, Response, Usage
 
@@ -12,7 +13,9 @@ _PER = 1_000_000
 
 
 def price(spec: ModelSpec, usage: Usage) -> float:
-    """Cost in USD of `usage` at the prices of `spec`."""
+    """Cost in USD of `usage` at the prices of `spec` (zero for a model declared free)."""
+    if spec.free:
+        return 0.0
     cache_read = spec.input_per_m if spec.cache_read_per_m is None else spec.cache_read_per_m
     cache_write = spec.input_per_m if spec.cache_write_per_m is None else spec.cache_write_per_m
     reasoning = spec.output_per_m if spec.reasoning_per_m is None else spec.reasoning_per_m
@@ -25,38 +28,89 @@ def price(spec: ModelSpec, usage: Usage) -> float:
     ) / _PER
 
 
+def valid_reported(reported) -> bool:
+    """A cost the provider reported that the router takes: a finite number, zero or more."""
+    return (isinstance(reported, (int, float)) and not isinstance(reported, bool) and math.isfinite(reported)
+            and reported >= 0)
+
+
 def cost_of(spec: ModelSpec, response: Response) -> float:
     """The provider's own reported cost when it gave a valid one, otherwise table pricing."""
-    reported = response.reported_cost
-    if (isinstance(reported, (int, float)) and not isinstance(reported, bool) and math.isfinite(reported)
-            and reported >= 0):
-        return float(reported)
+    if valid_reported(response.reported_cost):
+        return float(response.reported_cost)
     return price(spec, response.usage)
 
 
 def worst_case(spec: ModelSpec, messages: list[dict], room: int) -> float:
     """The most one call can cost: the input, estimated generously (three characters a token) at the highest
-    input price, plus the whole output room at the highest output price."""
+    input price (uncached, cache read or cache write), plus the whole output room at the highest output price.
+    Zero for a model declared free."""
+    if spec.free:
+        return 0.0
     chars = sum(len(str(m.get("content", ""))) for m in messages)
     input_tokens = chars // 3 + 8 * len(messages) + 8
-    input_rate = max(spec.input_per_m, spec.cache_write_per_m or 0.0)
+    input_rate = max(spec.input_per_m, spec.cache_read_per_m or 0.0, spec.cache_write_per_m or 0.0)
     output_rate = max(spec.output_per_m, spec.reasoning_per_m or 0.0)
     return (input_tokens * input_rate + room * output_rate) / _PER
 
 
-def _int(value) -> int:
+def _count(value) -> int | None:
+    """A token count as a provider may write it: 12, 12.0, "12", "12.0", Decimal("12"). None when it is not a count:
+    null, a label, true or false, a negative or endless number. The one reader of counts: what it does not read is
+    not a count anywhere, so no count is ever taken for present and then read as zero."""
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        return max(int(value or 0), 0)
-    except (TypeError, ValueError):
-        return 0
+        number = float(value)
+        if not math.isfinite(number) or number < 0:
+            return None
+        return value if isinstance(value, int) else int(number)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _int(value) -> int:
+    return _count(value) or 0
+
+
+# The counts that price a reply, one path each. A count of cached tokens alone prices nothing: it is part of the prompt.
+OPENAI_COUNTS = (("prompt_tokens",), ("completion_tokens",), ("total_tokens",),
+                 ("completion_tokens_details", "reasoning_tokens"))
+ANTHROPIC_COUNTS = (("input_tokens",), ("cache_read_input_tokens",), ("cache_creation_input_tokens",),
+                    ("output_tokens",))
+
+
+def has_counts(u: dict, paths: tuple[tuple[str, ...], ...]) -> bool:
+    """Whether a usage block holds at least one of the counts named by `paths`; a cost, a time or a label is none."""
+    for path in paths:
+        value = u
+        for name in path:
+            value = value.get(name) if isinstance(value, dict) else None
+        if _count(value) is not None:
+            return True
+    return False
+
+
+def readable(usage: Usage) -> tuple[Usage, list[str]]:
+    """`usage` with every field a number, and the names of the fields that were not one (read as zero)."""
+    counts, bad = {}, []
+    for f in fields(Usage):
+        value = getattr(usage, f.name)
+        count = _count(value)
+        if count is None:
+            bad.append(f.name)
+        counts[f.name] = 0 if count is None else value if isinstance(value, (int, float)) else count
+    if all(counts[name] is getattr(usage, name) for name in counts):
+        return usage, bad
+    return Usage(**counts), bad
 
 
 def usage_from_openai(u: dict | None) -> Usage:
     """Usage of an OpenAI-compatible chat completion (OpenAI, OpenRouter, Gemini's compatible endpoint, ...).
 
-    `completion_tokens` includes the reasoning tokens when the provider reports them in
-    `completion_tokens_details`. Some compatible endpoints report thinking only in `total_tokens`: then the excess
-    over prompt + completion is counted as reasoning, and the visible output is left as it is.
+    `completion_tokens` normally includes the reasoning tokens reported in `completion_tokens_details`. Some
+    compatible endpoints leave them out, and some report thinking only in `total_tokens`: the total tells. What it
+    has over prompt + completion was billed outside `completion_tokens`, and is counted as reasoning.
     """
     if not u:
         return Usage()
@@ -65,12 +119,9 @@ def usage_from_openai(u: dict | None) -> Usage:
     total = _int(u.get("total_tokens"))
     cached = min(_int((u.get("prompt_tokens_details") or {}).get("cached_tokens")), prompt)
     reasoning = _int((u.get("completion_tokens_details") or {}).get("reasoning_tokens"))
-    if reasoning:
-        visible = max(completion - reasoning, 0)
-    else:
-        visible = completion
-        if total > prompt + completion:
-            reasoning = total - prompt - completion
+    outside = max(total - prompt - completion, 0)
+    reasoning = max(reasoning, outside)
+    visible = max(completion + outside - reasoning, 0)
     return Usage(input=prompt - cached, cache_read=cached, output=visible, reasoning=reasoning)
 
 

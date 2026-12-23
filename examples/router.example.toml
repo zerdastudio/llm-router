@@ -24,6 +24,7 @@ tpm = 200000
 
 [providers.anthropic]
 transport = "anthropic"
+# base_url = "https://gateway.example.com"   # a gateway or proxy, without the final /v1; default: Anthropic's own
 api_key_env = ["ANTHROPIC_API_KEY"]
 rpm = 50
 

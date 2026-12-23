@@ -35,6 +35,10 @@ class ModelSpec:
     max_output_tokens: int = 1024
     # Room for one retry when a model spends all its output tokens thinking and writes no text. None: no retry.
     output_ceiling: int | None = None
+    # The calls cost nothing: priced at $0 whatever prices are given above, and never refused by a role's cap. When the
+    # provider reports a cost above zero, that wins: it is charged, and the Router treats the model as not free from
+    # then on.
+    free: bool = False
 
     def __post_init__(self):
         for name in ("key", "provider", "model"):
@@ -55,6 +59,8 @@ class ModelSpec:
                                                 or self.output_ceiling < self.max_output_tokens):
             raise ValueError(f"{where}: output_ceiling must be an integer >= max_output_tokens, "
                              f"not {self.output_ceiling!r}")
+        if not isinstance(self.free, bool):
+            raise ValueError(f"{where}: free must be True or False, not {self.free!r}")
 
 
 def _number(value) -> bool:
@@ -85,8 +91,10 @@ class Response:
     """What a transport returns for one call."""
 
     text: str
-    usage: Usage = field(default_factory=Usage)
-    finish: str = "stop"                   # "stop" | "length" (cut short) | "refusal"
+    usage: Usage | None = field(default_factory=Usage)   # None: the provider sent none (priced at zero, warned)
+    # "stop" | "length" (cut short by the output room) | "context" (cut short by the context window: more room would
+    # not help) | "refusal" | "error" (the provider answered, but its generation broke off)
+    finish: str = "stop"
     reported_cost: float | None = None     # a cost the provider reported itself; wins over table pricing
 
 

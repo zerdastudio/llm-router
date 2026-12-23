@@ -10,11 +10,15 @@ Their own automatic retries are switched off: retrying is the router's job, and 
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Protocol
 
 from .base import ModelSpec, Response, TransportError
-from .pricing import reported_cost, usage_from_anthropic, usage_from_openai
+from .pricing import (ANTHROPIC_COUNTS, OPENAI_COUNTS, has_counts, reported_cost, usage_from_anthropic,
+                      usage_from_openai)
 
 
 class Transport(Protocol):
@@ -32,11 +36,26 @@ def _as_dict(obj: Any) -> dict:
 
 
 def _retry_after(error: Exception) -> float | None:
+    """The seconds a `retry-after` header asks for. It gives them as a number or as a date (HTTP allows both), which is
+    read against the system's clock; a date already past, or a text that is neither, says nothing (None)."""
     try:
         value = error.response.headers.get("retry-after")  # type: ignore[attr-defined]
-        return float(value) if value is not None else None
-    except (AttributeError, TypeError, ValueError):
+    except AttributeError:
         return None
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:   # HTTP dates are GMT
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = when.timestamp() - time.time()
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return seconds if seconds > 0 else None
 
 
 def _status_error(error: Exception) -> TransportError | None:
@@ -84,21 +103,28 @@ class OpenAICompatTransport:
         choices = getattr(reply, "choices", None) or []
         message = getattr(choices[0], "message", None) if choices else None
         text = getattr(message, "content", None) or ""
+        reason = getattr(choices[0], "finish_reason", None) if choices else None
+        # content_filter: the provider withheld the answer, or stopped it halfway: about the request, not the model
+        # error: a 200 whose generation broke off upstream
+        finish = {"length": "length", "content_filter": "refusal", "error": "error"}.get(reason, "stop")
         if getattr(message, "refusal", None):
             finish = "refusal"
-        elif choices and getattr(choices[0], "finish_reason", None) == "length":
-            finish = "length"
-        else:
-            finish = "stop"
         usage = _as_dict(getattr(reply, "usage", None))
         cost = reported_cost(usage) if self.use_reported_cost else None
-        return Response(text=text, usage=usage_from_openai(usage), finish=finish, reported_cost=cost)
+        # No token count in the reply: None, so the router warns that the call is priced at zero.
+        return Response(text=text, usage=usage_from_openai(usage) if has_counts(usage, OPENAI_COUNTS) else None,
+                        finish=finish, reported_cost=cost)
 
 
 class AnthropicTransport:
-    """Anthropic's messages API. System messages are moved to the `system` parameter, as the API wants."""
+    """Anthropic's messages API. System messages are moved to the `system` parameter, as the API wants.
 
-    def __init__(self, *, client_factory: Callable[[str], Any] | None = None):
+    `base_url`: the address of a gateway or proxy that speaks the same API, without the final `/v1` (the SDK adds it).
+    None: the SDK's own default. A `client_factory` gets the key only: the address of its client is its own choice.
+    """
+
+    def __init__(self, base_url: str | None = None, *, client_factory: Callable[[str], Any] | None = None):
+        self.base_url = base_url or None
         self._factory = client_factory
         self._clients: dict[str, Any] = {}
 
@@ -108,7 +134,8 @@ class AnthropicTransport:
                 self._clients[api_key] = self._factory(api_key)
             else:
                 from anthropic import AsyncAnthropic
-                self._clients[api_key] = AsyncAnthropic(api_key=api_key, max_retries=0)
+                where = {"base_url": self.base_url} if self.base_url else {}
+                self._clients[api_key] = AsyncAnthropic(api_key=api_key, max_retries=0, **where)
         return self._clients[api_key]
 
     async def __call__(self, spec: ModelSpec, api_key: str, messages: list[dict], max_output_tokens: int) -> Response:
@@ -126,8 +153,11 @@ class AnthropicTransport:
         blocks = getattr(reply, "content", None) or []
         text = "".join(getattr(b, "text", "") or "" for b in blocks if getattr(b, "type", None) == "text")
         stop = getattr(reply, "stop_reason", None)
-        finish = {"max_tokens": "length", "refusal": "refusal"}.get(stop, "stop")
-        return Response(text=text, usage=usage_from_anthropic(_as_dict(getattr(reply, "usage", None))), finish=finish)
+        finish = {"max_tokens": "length", "model_context_window_exceeded": "context",
+                  "refusal": "refusal"}.get(stop, "stop")
+        usage = _as_dict(getattr(reply, "usage", None))
+        return Response(text=text, usage=usage_from_anthropic(usage) if has_counts(usage, ANTHROPIC_COUNTS) else None,
+                        finish=finish)
 
 
 @dataclass

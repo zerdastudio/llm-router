@@ -14,6 +14,18 @@ Clock = Callable[[], float]
 Sleep = Callable[[float], Awaitable[None]]
 
 
+# A wait shorter than this is no wait. The clock moves by a rounded amount, so after sleeping exactly the time asked
+# for, a remainder too small to move the clock again could be left, and `acquire` would sleep for ever.
+_NO_WAIT_S = 1e-6
+
+
+def _check_limits(rpm, tpm, rpd) -> None:
+    """Only None means no limit: 0 does not, and a key that may never be used is a mistake."""
+    for name, value in (("rpm", rpm), ("tpm", tpm), ("rpd", rpd)):
+        if value is not None and not value >= 1:
+            raise ValueError(f"{name} must be at least 1, or None for no limit, not {value!r}")
+
+
 class TokenBucket:
     """`capacity` units per `per_seconds`, refilled continuously (not reset at a fixed hour)."""
 
@@ -36,13 +48,17 @@ class TokenBucket:
         self._refill()
         if amount > self.capacity:
             return math.inf
-        if self.level >= amount:
-            return 0.0
-        return (amount - self.level) / self.rate
+        wait = (amount - self.level) / self.rate
+        return wait if wait > _NO_WAIT_S else 0.0
 
     def take(self, amount: float) -> None:
         self._refill()
         self.level -= amount
+
+    def give_back(self, amount: float) -> None:
+        """Undo a `take` whose call was never sent."""
+        self._refill()
+        self.level = min(self.capacity, self.level + amount)
 
 
 @dataclass
@@ -65,6 +81,20 @@ class Credential:
         for b, n in self._needs(tokens):
             b.take(n)
 
+    def give_back(self, tokens: int) -> None:
+        for b, n in self._needs(tokens):
+            b.give_back(n)
+
+    @classmethod
+    def with_limits(cls, name: str, secret: str, rpm: int | None, tpm: int | None, rpd: int | None,
+                    clock: Clock) -> "Credential":
+        """A key with its own buckets: `rpm` and `tpm` per minute, `rpd` per day (None: no limit)."""
+        _check_limits(rpm, tpm, rpd)
+        return cls(name=name, secret=secret,
+                   requests_minute=None if rpm is None else TokenBucket(rpm, 60, clock),
+                   tokens_minute=None if tpm is None else TokenBucket(tpm, 60, clock),
+                   requests_day=None if rpd is None else TokenBucket(rpd, 86400, clock))
+
 
 class KeyPool:
     """The API keys of one provider, used in turn, each with its own limits.
@@ -72,29 +102,33 @@ class KeyPool:
     `acquire` reserves the estimated tokens before the call. When no key is free now, it waits for the earliest
     refill if that comes within `max_wait` seconds; it never waits out a cooldown after an error, and it gives up
     (returns None) instead of waiting longer.
+
+    The limits belong to the key itself, not to its name: the same secret listed twice is one credential. Pools
+    given the same `shared` dict (secret -> Credential) also share the credentials of the keys they have in common;
+    a credential already in it keeps its own limits (the config loader puts there the strictest of each).
     """
 
     def __init__(self, provider: str, keys: list[tuple[str, str]], *, rpm: int | None = None,
                  tpm: int | None = None, rpd: int | None = None, max_wait: float = 10.0,
-                 clock: Clock = time.monotonic, sleep: Sleep = asyncio.sleep):
+                 clock: Clock = time.monotonic, sleep: Sleep = asyncio.sleep,
+                 shared: dict[str, Credential] | None = None):
         if not keys:
             raise ValueError(f"provider {provider!r} has no keys")
+        _check_limits(rpm, tpm, rpd)   # also when a shared credential brings its own
         self.provider = provider
         self.max_wait = max_wait
         self._clock = clock
         self._sleep = sleep
         self._lock = asyncio.Lock()
         self._next = 0
-        self.credentials = [
-            Credential(
-                name=name,
-                secret=secret,
-                requests_minute=TokenBucket(rpm, 60, clock) if rpm else None,
-                tokens_minute=TokenBucket(tpm, 60, clock) if tpm else None,
-                requests_day=TokenBucket(rpd, 86400, clock) if rpd else None,
-            )
-            for name, secret in keys
-        ]
+        made = {} if shared is None else shared
+        self.credentials: list[Credential] = []
+        for name, secret in keys:
+            cred = made.get(secret)
+            if cred is None:
+                cred = made[secret] = Credential.with_limits(name, secret, rpm, tpm, rpd, clock)
+            if not any(c is cred for c in self.credentials):
+                self.credentials.append(cred)
 
     async def acquire(self, tokens: int) -> Credential | None:
         waited = 0.0
@@ -120,11 +154,18 @@ class KeyPool:
             await self._sleep(soonest)
             waited += soonest
 
+    def give_back(self, cred: Credential, tokens: int) -> None:
+        """Return what `acquire(tokens)` took from `cred`, for a call that was not sent after all."""
+        cred.give_back(tokens)
+
     def cooldown(self, cred: Credential, seconds: float) -> None:
         cred.cooldown_until = max(cred.cooldown_until, self._clock() + max(seconds, 0.0))
 
 
 CLOSED, PROBE = "closed", "probe"
+
+
+NO_PROBE = 0   # the probe number of a request that holds no probe: numbers start at 1
 
 
 class CircuitBreaker:
@@ -133,7 +174,10 @@ class CircuitBreaker:
     When the cooldown is over the model gets one more chance, and only one: a single request may probe it while
     the others keep skipping it. A success closes the breaker, a failure opens it again straight away. A probe
     that ends without a verdict (the request was answered earlier in the chain, or cancelled) is handed back
-    with `done`; one that is never handed back expires after another cooldown.
+    with `done`; one that is never handed back expires after another cooldown, unless it was taken with
+    `admit(key, until_done=True)`, as the Router takes it: then it is held until its verdict or `done`, however
+    long the call lasts. Each probe has a number (`probe_id`): `done`, `success` and `failure` given that number
+    touch that probe only, never one another request holds (`NO_PROBE` is the number of a request that holds none).
     """
 
     def __init__(self, threshold: int = 3, cooldown: float = 60.0, clock: Clock = time.monotonic):
@@ -144,35 +188,53 @@ class CircuitBreaker:
         self._clock = clock
         self._failures: dict[str, int] = {}
         self._opened_at: dict[str, float] = {}
-        self._probing: dict[str, float] = {}
+        self._probing: dict[str, tuple[float, int, bool]] = {}   # key -> (when given, its number, expires)
+        self._probes = 0
 
-    def admit(self, key: str) -> str | None:
-        """CLOSED: use it. PROBE: use it, as the one trial after a cooldown. None: skip it."""
+    def peek(self, key: str) -> str | None:
+        """What `admit` would answer now, without taking the probe."""
         if self._failures.get(key, 0) < self.threshold:
             return CLOSED
         now = self._clock()
         if now - self._opened_at[key] < self.cooldown:
             return None
-        started = self._probing.get(key)
-        if started is not None and now - started < self.cooldown:
+        probe = self._probing.get(key)
+        if probe is not None and (not probe[2] or now - probe[0] < self.cooldown):
             return None
-        self._probing[key] = now
         return PROBE
+
+    def admit(self, key: str, *, until_done: bool = False) -> str | None:
+        """CLOSED: use it. PROBE: use it, as the one trial after a cooldown. None: skip it.
+        With `until_done`, the trial does not expire: the caller must end it with success, failure or done."""
+        verdict = self.peek(key)
+        if verdict == PROBE:
+            self._probes += 1
+            self._probing[key] = (self._clock(), self._probes, not until_done)
+        return verdict
 
     def allows(self, key: str) -> bool:
         return self.admit(key) is not None
 
-    def done(self, key: str) -> None:
-        self._probing.pop(key, None)
+    def probe_id(self, key: str) -> int | None:
+        """The number of the probe the model is out on, or None."""
+        probe = self._probing.get(key)
+        return None if probe is None else probe[1]
 
-    def failure(self, key: str) -> None:
-        self._probing.pop(key, None)
+    def done(self, key: str, probe: int | None = None) -> None:
+        """Hand back the model's probe; with `probe`, only if it is still that one."""
+        if probe is None or self.probe_id(key) == probe:
+            self._probing.pop(key, None)
+
+    def failure(self, key: str, probe: int | None = None) -> None:
+        """A failed call. With `probe`, a trial another request holds is left to it."""
+        self.done(key, probe)
         self._failures[key] = self._failures.get(key, 0) + 1
         if self._failures[key] >= self.threshold:
             self._opened_at[key] = self._clock()
 
-    def success(self, key: str) -> None:
-        self._probing.pop(key, None)
+    def success(self, key: str, probe: int | None = None) -> None:
+        """A model that answered: the breaker closes. With `probe`, a trial another request holds is left to it."""
+        self.done(key, probe)
         self._failures.pop(key, None)
         self._opened_at.pop(key, None)
 

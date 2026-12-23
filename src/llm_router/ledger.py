@@ -21,7 +21,9 @@ class JsonlLedger:
 
     def __call__(self, attempt: Attempt) -> None:
         row = {"ts": round(time.time(), 3), **attempt.as_dict()}
-        with open(self.path, "a", encoding="utf-8") as f:
+        # half a surrogate pair (an error text cut inside an emoji, an undecodable byte) has no UTF-8 form: it is
+        # written as its JSON escape, \udXXX, so the row is kept and reads back the same
+        with open(self.path, "a", encoding="utf-8", errors="backslashreplace") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
