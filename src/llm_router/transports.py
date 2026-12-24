@@ -10,6 +10,7 @@ Their own automatic retries are switched off: retrying is the router's job, and 
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 from dataclasses import dataclass
@@ -18,8 +19,10 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Protocol
 
 from .base import ModelSpec, Response, TransportError
-from .pricing import (ANTHROPIC_COUNTS, OPENAI_COUNTS, has_counts, reported_cost, usage_from_anthropic,
-                      usage_from_openai)
+from .pricing import (ANTHROPIC_COUNTS, OPENAI_CACHE_COUNTS, OPENAI_COUNTS, has_counts, reported_cost,
+                      unreadable_counts, usage_from_anthropic, usage_from_openai)
+
+log = logging.getLogger("llm_router")
 
 
 class Transport(Protocol):
@@ -34,6 +37,27 @@ def _as_dict(obj: Any) -> dict:
         return obj
     dump = getattr(obj, "model_dump", None)
     return dump() if callable(dump) else {}
+
+
+def _text_of(content: Any) -> str:
+    """The text of a message's `content`: a string, or a list of pieces, whose text pieces are joined in order."""
+    if isinstance(content, (list, tuple)):
+        pieces = [_as_dict(piece) for piece in content]
+        return "".join(p["text"] for p in pieces if p.get("type") == "text" and isinstance(p.get("text"), str))
+    return content or ""
+
+
+def _warn_unreadable(warned: set[tuple[str, str]], key: str, names: list[str]) -> None:
+    """Say which numbers of a reply could not be read: once for each model and name, not once a call."""
+    for name in names:
+        if (key, name) not in warned:
+            warned.add((key, name))
+            if name == "cost":
+                log.warning("%s: the cost in the reply cannot be read; it is not used, and the call is priced from "
+                            "the table (said once)", key)
+            else:
+                log.warning("%s: the count %s in the reply cannot be read; it is not used, so the recorded usage, and "
+                            "a cost priced from the table, may be wrong (said once)", key, name)
 
 
 def _retry_after(error: Exception) -> float | None:
@@ -82,7 +106,7 @@ def _anthropic_system(messages: list[dict]) -> str | list:
         for block in content if isinstance(content, (list, tuple)) else [str(content)]:
             if not isinstance(block, str):
                 blocks.append(block)
-            elif block.strip():   # the API refuses a blank text block
+            elif block.strip():   # a blank text block carries nothing
                 blocks.append({"type": "text", "text": block})
     return blocks
 
@@ -101,6 +125,7 @@ class OpenAICompatTransport:
         self.use_reported_cost = use_reported_cost
         self._factory = client_factory
         self._clients: dict[str, Any] = {}
+        self._warned: set[tuple[str, str]] = set()   # (model, number) of the unreadable ones already said
 
     def _client(self, api_key: str):
         if api_key not in self._clients:
@@ -123,7 +148,7 @@ class OpenAICompatTransport:
             raise mapped from e
         choices = getattr(reply, "choices", None) or []
         message = getattr(choices[0], "message", None) if choices else None
-        text = getattr(message, "content", None) or ""
+        text = _text_of(getattr(message, "content", None))
         reason = getattr(choices[0], "finish_reason", None) if choices else None
         # content_filter: the provider withheld the answer, or stopped it halfway: about the request, not the model
         # error: a 200 whose generation broke off upstream
@@ -132,6 +157,10 @@ class OpenAICompatTransport:
             finish = "refusal"
         usage = _as_dict(getattr(reply, "usage", None))
         cost = reported_cost(usage) if self.use_reported_cost else None
+        unread = unreadable_counts(usage, OPENAI_COUNTS + OPENAI_CACHE_COUNTS)
+        if self.use_reported_cost and cost is None and usage.get("cost") is not None:
+            unread.append("cost")
+        _warn_unreadable(self._warned, spec.key, unread)
         # No token count in the reply: None, so the router warns that the call is priced at zero.
         return Response(text=text, usage=usage_from_openai(usage) if has_counts(usage, OPENAI_COUNTS) else None,
                         finish=finish, reported_cost=cost)
@@ -148,6 +177,7 @@ class AnthropicTransport:
         self.base_url = base_url or None
         self._factory = client_factory
         self._clients: dict[str, Any] = {}
+        self._warned: set[tuple[str, str]] = set()   # (model, number) of the unreadable ones already said
 
     def _client(self, api_key: str):
         if api_key not in self._clients:
@@ -177,6 +207,7 @@ class AnthropicTransport:
         finish = {"max_tokens": "length", "model_context_window_exceeded": "context",
                   "refusal": "refusal"}.get(stop, "stop")
         usage = _as_dict(getattr(reply, "usage", None))
+        _warn_unreadable(self._warned, spec.key, unreadable_counts(usage, ANTHROPIC_COUNTS))
         return Response(text=text, usage=usage_from_anthropic(usage) if has_counts(usage, ANTHROPIC_COUNTS) else None,
                         finish=finish)
 

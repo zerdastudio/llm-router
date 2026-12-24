@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
@@ -17,6 +18,11 @@ Sleep = Callable[[float], Awaitable[None]]
 # A wait shorter than this is no wait. The clock moves by a rounded amount, so after sleeping exactly the time asked
 # for, a remainder too small to move the clock again could be left, and `acquire` would sleep for ever.
 _NO_WAIT_S = 1e-6
+
+# The model a call of `KeyPool.acquire` is for, set by the Router around it: `acquire(tokens)` keeps its one argument,
+# so a pool that wraps or overrides it with that signature goes on working, and the keys that rest for that model only
+# are still passed over. None: a call for no model in particular, which sees only the rests for everybody.
+_asking_for: ContextVar[str | None] = ContextVar("llm_router_asking_for", default=None)
 
 
 def _check_limits(rpm, tpm, rpd) -> None:
@@ -69,6 +75,8 @@ class Credential:
     tokens_minute: TokenBucket | None = None
     requests_day: TokenBucket | None = None
     cooldown_until: float = 0.0
+    # model key -> the time until which this key rests for that model only, the other models using it meanwhile
+    model_cooldowns: dict[str, float] = field(default_factory=dict, repr=False)
 
     def _needs(self, tokens: int):
         return [(b, n) for b, n in ((self.requests_minute, 1), (self.tokens_minute, tokens), (self.requests_day, 1))
@@ -101,7 +109,8 @@ class KeyPool:
 
     `acquire` reserves the estimated tokens before the call. When no key is free now, it waits for the earliest
     refill if that comes within `max_wait` seconds; it never waits out a cooldown after an error, and it gives up
-    (returns None) instead of waiting longer.
+    (returns None) instead of waiting longer. A key that rests for one model only (`cooldown_for_model`) is passed over,
+    the same way, when the Router asks for a key for that model; the other models use it meanwhile.
 
     The limits belong to the key itself, not to its name: the same secret listed twice is one credential. Pools
     given the same `shared` dict (secret -> Credential) also share the credentials of the keys they have in common;
@@ -131,6 +140,7 @@ class KeyPool:
                 self.credentials.append(cred)
 
     async def acquire(self, tokens: int) -> Credential | None:
+        model = _asking_for.get()
         waited = 0.0
         while True:
             async with self._lock:
@@ -140,7 +150,7 @@ class KeyPool:
                 for i in range(count):
                     index = (self._next + i) % count
                     cred = self.credentials[index]
-                    if cred.cooldown_until > now:
+                    if cred.cooldown_until > now or cred.model_cooldowns.get(model, 0.0) > now:
                         continue
                     wait = cred.wait_for(tokens)
                     if wait == 0:
@@ -160,6 +170,10 @@ class KeyPool:
 
     def cooldown(self, cred: Credential, seconds: float) -> None:
         cred.cooldown_until = max(cred.cooldown_until, self._clock() + max(seconds, 0.0))
+
+    def cooldown_for_model(self, cred: Credential, model: str, seconds: float) -> None:
+        """Rest the key for `seconds` for `model` only: the other models go on using it. `cooldown` is not called."""
+        cred.model_cooldowns[model] = max(cred.model_cooldowns.get(model, 0.0), self._clock() + max(seconds, 0.0))
 
 
 CLOSED, PROBE = "closed", "probe"
@@ -222,6 +236,14 @@ class CircuitBreaker:
         probe = self._probing.get(key)
         return None if probe is None else probe[1]
 
+    def is_current(self, key: str, probe: int | None) -> bool:
+        """Whether the probe numbered `probe` is still a leave to call the model: it is held, and was given since the
+        breaker last opened (or the breaker has closed since). A trial of an earlier opening is not. A trial taken
+        without `until_done` that is past its time answers True too, until it ends or another trial is given, although
+        the breaker would already give the trial to another request."""
+        trial, opened = self._probing.get(key), self._opened_at.get(key)
+        return trial is not None and trial[1] == probe and (opened is None or trial[0] > opened)
+
     def done(self, key: str, probe: int | None = None) -> None:
         """Hand back the model's probe; with `probe`, only if it is still that one."""
         if probe is None or self.probe_id(key) == probe:
@@ -229,11 +251,9 @@ class CircuitBreaker:
 
     def failure(self, key: str, probe: int | None = None) -> None:
         """A failed call. With `probe`, a trial another request holds is left to it, and so is the cooldown."""
-        trial, opened = self._probing.get(key), self._opened_at.get(key)
         # already open, and not by leave of a trial given since: a call sent before it opened, or one sent anyway
         # because every model was open. A failure without a number may be the trial's: it restarts the cooldown
-        stray = (probe is not None and opened is not None
-                 and not (trial is not None and trial[1] == probe and trial[0] > opened))
+        stray = probe is not None and key in self._opened_at and not self.is_current(key, probe)
         self.done(key, probe)
         self._failures[key] = self._failures.get(key, 0) + 1
         if self._failures[key] >= self.threshold and not stray:

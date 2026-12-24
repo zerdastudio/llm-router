@@ -14,7 +14,7 @@ from typing import Callable, Iterable
 from .base import (GRADES, Attempt, BudgetExhausted, ChainExhausted, ModelSpec, Response, Result, TransportError,
                    UnknownRole, Usage, check_grade)
 from .budget import RoleBudget
-from .limits import NO_PROBE, PROBE, CircuitBreaker, Clock, KeyPool
+from .limits import CLOSED, NO_PROBE, PROBE, CircuitBreaker, Clock, KeyPool, _asking_for
 from .pricing import cost_of, readable, valid_reported, worst_case
 from .transports import Transport
 
@@ -197,7 +197,8 @@ class Router:
                 log.warning("on_attempt callback failed: %s", _describe(e))
 
     def _in_service_on(self, cred, but: str) -> bool:
-        """Whether a model other than `but`, of any role, uses this key and its breaker is not open."""
+        """Whether a model other than `but`, of any role, uses this key and is in service: its breaker is closed, or
+        open past its cooldown with its trial not taken."""
         return any(cred is c for key, spec in self.models.items() if key != but and self.breaker.peek(key) is not None
                    for c in self.pools[spec.provider].credentials)
 
@@ -297,6 +298,9 @@ class Router:
                     try:
                         pool = self.pools[spec.provider]
                         tokens = estimate_tokens(messages, room)
+                        # a key that rests for this model only is passed over; not by a retry with more room, whose
+                        # first try is paid and whose model answered
+                        asking = _asking_for.set(None if sent else key)
                         try:
                             cred = await pool.acquire(tokens)
                         except asyncio.CancelledError:   # nothing was sent: the attempt cost nothing
@@ -304,6 +308,13 @@ class Router:
                                 self.breaker.failure(key, mine)
                             self._record(attempts, attempt("cancelled", error="cancelled while waiting for a key"))
                             raise
+                        finally:
+                            _asking_for.reset(asking)
+                        if (cred is not None and not sent
+                                and getattr(cred, "model_cooldowns", {}).get(key, 0.0) > self._clock()):
+                            # a pool of the user, whose own `acquire` does not pass over a key that rests for one model
+                            pool.give_back(cred, tokens)
+                            cred = None
                         if cred is None:
                             if owed:   # as above
                                 self.breaker.failure(key, mine)
@@ -313,6 +324,11 @@ class Router:
                         if spec.free and key in self._billed:   # billed during the wait: this call asks the cap too
                             pool.give_back(cred, tokens)
                             continue
+                        if key in probes and not self.breaker.is_current(key, probes[key]):
+                            # the breaker opened again after this trial was given (a late success closed it, a late
+                            # failure opened it): a trial of an earlier opening is no leave to call, and it goes back
+                            self.breaker.done(key, probes.pop(key))
+                            mine = NO_PROBE
                         if key not in probes:   # it may have opened, or its cooldown ended, in the wait for the key
                             verdict = self.breaker.admit(key, until_done=True)
                             if verdict is None and not (sent or forced):   # skipped after all: the key gets its room
@@ -325,6 +341,9 @@ class Router:
                                 probes[key] = mine = self.breaker.probe_id(key)
                         if not sent:
                             sent, called = True, called + 1
+                        # open when the call leaves, as its trial or not; a trial still held after a late success has
+                        # closed the breaker is the call of a model in service
+                        was_open = self.breaker.peek(key) != CLOSED
 
                         started = self._clock()
                         failed = dict(cost=None)
@@ -345,10 +364,15 @@ class Router:
                             break
                         except TransportError as e:
                             rest = cooldown_for(e.status)
-                            if were_open and key not in probes and e.status != 429 and self._in_service_on(cred, key):
-                                rest = None   # that model is down, as was known, and the key serves another
                             if rest is not None:
-                                pool.cooldown(cred, e.retry_after if _usable_wait(e.retry_after) else rest)
+                                rest = e.retry_after if _usable_wait(e.retry_after) else rest
+                                alone = getattr(pool, "cooldown_for_model", None)   # a pool of the user may not have it
+                                if was_open and e.status != 429 and alone and self._in_service_on(cred, key):
+                                    # sent while its breaker was open, as its trial or not: that model is down, and
+                                    # the key serves another. It rests for this model only
+                                    alone(cred, key, rest)
+                                else:
+                                    pool.cooldown(cred, rest)
                             self.breaker.failure(key, mine)
                             self._record(attempts, attempt("http_error", error=_describe(e),
                                                            duration_ms=self._ms(started), **failed))

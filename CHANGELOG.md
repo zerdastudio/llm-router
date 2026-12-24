@@ -1,5 +1,44 @@
 # Changelog
 
+## 2.1.3 (December 2026)
+
+- **A model that is down rests a key for itself only, when a model in service uses the key too.** After a 5xx of a
+  model whose breaker was open when its call left, its trial included, on a key that another model in service also uses,
+  the key rests for that model only, as long as it would have rested for everybody (`retry-after` when it is usable,
+  otherwise the usual rest). The other models use the key at once; the model that failed is not called with it until
+  then, and takes another key of its provider that does not rest, or is passed over as a model with no free key. A model
+  in service is one, of any role, whose breaker is closed, or open past its cooldown and waiting for a trial that no
+  request holds. 2.1.2 rested the key for everybody in this case, so a role whose models were all open, or a trial, took
+  the key from another role that works; and when the model had been tried after all because the others had no free key,
+  it left the key alone, `retry-after` included. A 429 still rests the key for everybody, and so does a 5xx of a model
+  whose breaker was closed when its call left, and a 5xx on a key that no model in service uses. A model open at its
+  turn and closed again when its call leaves is in service: its 5xx rests the key for everybody, which 2.1.2 left alone
+  when it was tried after all. A retry with more room, already paid, may use a key that rests for its model only. The
+  rest is kept on the key (`Credential.model_cooldowns`), so pools that share the key share it; the new
+  `KeyPool.cooldown_for_model` sets it, and `KeyPool.acquire(tokens)`, called by the router, passes over a key that
+  rests for the model it asks for, without waiting for it or taking room on it. A pool without `cooldown_for_model`
+  rests the key for everybody. A pool of your own that chooses the key in its own `acquire` need not look at these
+  rests: the router gives back a key that rests for the model, and passes the model over. One that overrides
+  `cooldown` is not called by it for a rest for one model, so override `cooldown_for_model` too to see those.
+- **A trial given before the breaker opened again is no leave to call.** A request that held a model's trial and waited
+  for its key called the model even if, during the wait, a late success closed the breaker and a late failure opened it
+  again: the call went out inside the new cooldown. Now the breaker is read again when the key is there: the old trial
+  is handed back, and the model is skipped, or tried as the trial of this opening if its cooldown is over; when no other
+  model could be called, it is tried after all as an open model, not as its trial. `CircuitBreaker.is_current(key,
+  probe)` tells whether a trial is still the one of the present opening.
+- **An answer whose text came in pieces was lost.** An OpenAI-compatible endpoint that writes `content` as a list of
+  `{"type": "text", "text": ...}` had a paid answer recorded as `empty`. The texts are now joined, in order; pieces that
+  are not text are left out.
+- **A reported cost too big for a float lost the answer** in an `OverflowError`. It now counts as a cost that cannot be
+  read: the text is returned and priced from the table. The same goes for a `reported_cost` from a transport of your
+  own.
+- **A count that cannot be read was taken as 0 in silence** (`"1,000"`, `-5`, `nan`, a number too big), by both
+  transports. It is priced as before, and there is now a warning, once for each model and count. A count that is missing
+  or `None` gets none.
+- **A reported cost that cannot be read was dropped in silence.** With `use_reported_cost` there is now a warning, once
+  for each model, and the call is priced from the table. A `cost` of `true` or `false`, read as $1 or $0 before, is one
+  of these.
+
 ## 2.1.2 (December 2026)
 
 - A model priced 0 and 0 without `free = true` is still accepted, and `router.warnings` now says what the cap can and

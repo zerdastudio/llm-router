@@ -5,6 +5,7 @@ Prices are configuration, never built in: providers change them, and a price tab
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import fields
 
 from .base import ModelSpec, Response, Usage
@@ -30,8 +31,9 @@ def price(spec: ModelSpec, usage: Usage) -> float:
 
 def valid_reported(reported) -> bool:
     """A cost the provider reported that the router takes: a finite number, zero or more."""
-    return (isinstance(reported, (int, float)) and not isinstance(reported, bool) and math.isfinite(reported)
-            and reported >= 0)
+    # compared, not asked of math.isfinite: that raises on a whole number too big for a float
+    return (isinstance(reported, (int, float)) and not isinstance(reported, bool)
+            and 0 <= reported <= sys.float_info.max)
 
 
 def cost_of(spec: ModelSpec, response: Response) -> float:
@@ -78,17 +80,26 @@ OPENAI_COUNTS = (("prompt_tokens",), ("completion_tokens",), ("total_tokens",),
                  ("completion_tokens_details", "reasoning_tokens"))
 ANTHROPIC_COUNTS = (("input_tokens",), ("cache_read_input_tokens",), ("cache_creation_input_tokens",),
                     ("output_tokens",))
+# Parts of the prompt: they price nothing on their own, but one that cannot be read changes the cost.
+OPENAI_CACHE_COUNTS = (("prompt_tokens_details", "cached_tokens"), ("prompt_tokens_details", "cache_write_tokens"))
+
+
+def _value(u: dict, path: tuple[str, ...]):
+    """What a usage block holds at `path`, or None."""
+    value = u
+    for name in path:
+        value = value.get(name) if isinstance(value, dict) else None
+    return value
 
 
 def has_counts(u: dict, paths: tuple[tuple[str, ...], ...]) -> bool:
     """Whether a usage block holds at least one of the counts named by `paths`; a cost, a time or a label is none."""
-    for path in paths:
-        value = u
-        for name in path:
-            value = value.get(name) if isinstance(value, dict) else None
-        if _count(value) is not None:
-            return True
-    return False
+    return any(_count(_value(u, path)) is not None for path in paths)
+
+
+def unreadable_counts(u: dict, paths: tuple[tuple[str, ...], ...]) -> list[str]:
+    """The names, among `paths`, of the counts that are there and are not a count. Missing and None are not there."""
+    return [".".join(path) for path in paths if _value(u, path) is not None and _count(_value(u, path)) is None]
 
 
 def _table(value) -> dict:
@@ -149,10 +160,10 @@ def usage_from_anthropic(u: dict | None) -> Usage:
 
 def reported_cost(u: dict | None) -> float | None:
     """A cost the provider put in the usage block (OpenRouter does), or None when absent or not a valid number."""
-    if not u or "cost" not in u:
+    if not u or "cost" not in u or isinstance(u["cost"], bool):
         return None
     try:
         value = float(u["cost"])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return value if math.isfinite(value) and value >= 0 else None
