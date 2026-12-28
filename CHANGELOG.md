@@ -1,5 +1,46 @@
 # Changelog
 
+## 2.1.4 (December 2026)
+
+On Python 3.11 a transport now runs in the task of its request, as it already did on 3.12 and later.
+
+- **A cancelled request could go on, and pay the next model**, when its transport turned the cancellation into an error
+  or an answer of its own. It now ends with `CancelledError`, whatever the transport makes of it. An answer
+  that came all the same is charged, and its ledger row, `cancelled`, has the cost.
+- A request made by a task that had been cancelled before, and had gone on, ended with `CancelledError` at the first
+  cancellation inside a transport. That is now an error of that model, and the chain goes on.
+- **A message changed while its request waited for a key was sent as changed**, at a cost that nothing had reserved. The
+  lists and dicts of the messages are now copied when the request starts. A transport gets that copy.
+- **`max_output_tokens=float("inf")` passed any cap** when the output price is 0, and the cap stayed off for the calls
+  sent with it. It is now a `ValueError`, and so is a room that is not a whole number; `RoleBudget.reserve` refuses NaN.
+- **Reasoning tokens reported beside the completion, with no total, took the place of the visible ones**, so the call
+  was priced too low. More reasoning than completion tokens cannot be inside them: both are now counted.
+- A cost too big for a float was recorded as infinite and never charged. It is now charged as the largest float.
+- The tolerance of a cap close to the largest float made it endless.
+- A `reported_cost` written as a `Decimal`, by a transport of your own, was dropped in silence. It is now read.
+- **A key pool of your own without `credentials` ended a request with `AttributeError`**, also a request on another
+  provider, after a 5xx of a model whose breaker was open.
+- **A model that no role uses counted as in service**: a 5xx of a model that is down left the key they share free for
+  everybody, with nobody to use it. The key now rests, as it does when no other model is on it.
+- A `TransportError` that is also a `TimeoutError` lost its status: its key did not rest. It is now an `http_error`.
+- A `TransportError` whose status is not a number (`"503"`) ended the request with `TypeError`. It is now an
+  `http_error` of that model, and the chain goes on; its key does not rest.
+- The `Usage` of an attempt changed later when a transport used the same object again for its next answer.
+- A refusal written as a piece of the content (`{"type": "refusal"}`) was an empty answer, and counted as a failure of
+  the model. It is now a refusal.
+- An answer DeepSeek interrupted (`insufficient_system_resource`) was returned as a full one. It now moves on.
+- **A ledger line with a number that cannot be summed stopped the whole summary** (`NaN`, infinite, too big for a float)
+  or spoiled its totals, and one nested too deep stopped it too. It is now left out, with the warning that names it.
+- A ledger line whose cost or duration is `true` or `false` was read as 1 or 0. It is now left out in the same way.
+- A transport given to the loader that is falsy (one with a length of 0, say) was replaced by the provider's own.
+- `max_tokens_param = "model"` or `"messages"`, which made every call fail, is refused when the router is built.
+- A date as `base_url`, which TOML can write without quotes, is refused like any other value that is not a string.
+- A request that woke up late from a wait for a key, and found it taken, could wait again past `max_wait`. The time that
+  really passed now counts. A key that is free when it wakes up is still used.
+- A price, a timeout or a `max_wait` too big for a float raised `OverflowError`. It is now the `ValueError` that names
+  it.
+- The warning about a `base_url` that ends in `/v1`, for `anthropic`, is now given also when the key is not set yet.
+
 ## 2.1.3 (December 2026)
 
 - **A model that is down rests a key for itself only, when a model in service uses the key too.** After a 5xx of a

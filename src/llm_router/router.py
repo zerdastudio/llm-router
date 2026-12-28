@@ -24,9 +24,11 @@ log = logging.getLogger("llm_router")
 def cooldown_for(status: int | None) -> float | None:
     """Seconds a key rests after an HTTP error: rate limits and server errors (but not 501, which will not get
     better by waiting). None: the key does not rest."""
+    if not isinstance(status, (int, float)):   # none, or a text from a transport of the user's: no status to go by
+        return None
     if status == 429:
         return 30.0
-    if status is not None and 500 <= status <= 599 and status != 501:
+    if 500 <= status <= 599 and status != 501:
         return 10.0
     return None
 
@@ -51,26 +53,54 @@ def _describe(error: BaseException) -> str:
     return f"{type(error).__name__}: {text}"[:300]
 
 
+def _own_copy(value):
+    """A copy of the lists and dicts of a message, all the way down; what they hold (texts, objects) is shared."""
+    if isinstance(value, dict):
+        return {k: _own_copy(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_own_copy(v) for v in value]
+    return value
+
+
 class _RaisedInside(Exception):
-    """A TimeoutError or a CancelledError of the transport's own, kept apart from the router's timeout and from a
-    cancellation of the request."""
+    """A CancelledError of the transport's own, kept apart from a cancellation of the request."""
 
     def __init__(self, original: BaseException):
         super().__init__(_describe(original))
 
 
-async def _call(transport: Transport, spec: ModelSpec, secret: str, messages: list[dict], room: int):
+class _TimedOut(Exception):
+    """The router's own timeout, kept apart from a TimeoutError the transport raises."""
+
+
+async def _call(transport: Transport, spec: ModelSpec, secret: str, messages: list[dict], room: int, before: int):
+    """One call, within the model's timeout: what the transport gave, and whether the request was cancelled meanwhile.
+
+    It runs in the request's own task: a shield around the transport's cleanup (anyio's, in the SDKs' HTTP layer)
+    holds only there. `cancelling()` counts the cancellations of that task, and `before` is its count when the request
+    started. A new one is the request's, whatever the transport made of it, and an answer that came all the same is
+    given back to be charged. A CancelledError with none new is a failure of this call. A transport that answers after
+    its timeout has cancelled it has answered too."""
+    task = asyncio.current_task()
+    response = error = None
     try:
-        return await transport(spec, secret, messages, room)
+        async with asyncio.timeout(spec.timeout):
+            try:
+                response = await transport(spec, secret, messages, room)
+            except Exception as e:   # kept: a TimeoutError out of the block is the router's own
+                error = e
     except TimeoutError as e:
-        raise _RaisedInside(e) from e
+        raise _TimedOut() from e
     except asyncio.CancelledError as e:
-        # Someone cancelled this task (the caller, a timeout around it): cancelling() counts it, and it goes on. When
-        # nobody did, something the transport was waiting on was cancelled: a failure of this call, not of the request.
-        task = asyncio.current_task()
-        if task is None or task.cancelling():
+        if task.cancelling() > before:
             raise
         raise _RaisedInside(e) from e
+    cancelled = task.cancelling() > before
+    if error is not None:
+        if cancelled:
+            raise asyncio.CancelledError() from error
+        raise error
+    return response, cancelled
 
 
 class Router:
@@ -198,9 +228,12 @@ class Router:
 
     def _in_service_on(self, cred, but: str) -> bool:
         """Whether a model other than `but`, of any role, uses this key and is in service: its breaker is closed, or
-        open past its cooldown with its trial not taken."""
-        return any(cred is c for key, spec in self.models.items() if key != but and self.breaker.peek(key) is not None
-                   for c in self.pools[spec.provider].credentials)
+        open past its cooldown with its trial not taken. A model that no chain names is of no role."""
+        chains = [self._fallback, *self._chains.values(), *(c for pair in self._grades.values() for c in pair.values())]
+        named = {key for chain in chains for key in chain}
+        return any(cred is c for key, spec in self.models.items()
+                   if key != but and key in named and self.breaker.peek(key) is not None
+                   for c in getattr(self.pools[spec.provider], "credentials", ()))   # a pool of the user's: maybe none
 
     def _spec(self, key: str) -> ModelSpec:
         """The model, without its `free` once its provider has reported a cost for it."""
@@ -214,12 +247,21 @@ class Router:
                        grade: str | None = None) -> Result:
         """Answer one request. `grade` picks premium or standard for this call only; the active grade stays.
         `max_output_tokens` replaces the model's own output room (None or 0: the model's)."""
-        # a negative room (or NaN) would make the worst case small, and the call would pass a cap it does not fit
-        if max_output_tokens is not None and not max_output_tokens >= 0:
-            raise ValueError(f"max_output_tokens must be a number of tokens >= 1, not {max_output_tokens!r}")
+        # a negative or endless room (or NaN) would make the worst case small, or no number: the call would pass a cap
+        # it does not fit
+        if max_output_tokens is not None and not (0 <= max_output_tokens < math.inf
+                                                  and max_output_tokens == int(max_output_tokens)):
+            raise ValueError(f"max_output_tokens must be a whole number of tokens >= 1, not {max_output_tokens!r}")
         budget = self.budgets.get(role)
         if budget is None or (role not in self._chains and role not in self._grades):
             raise UnknownRole(role)
+        # what is reserved is what is sent: the caller may change its messages while the request waits for a key
+        messages = [_own_copy(m) for m in messages]
+        # a task cancelled earlier may have gone on: that one is not of this request. One asked and not delivered yet (a
+        # Ctrl-C while the caller was at work) is: it arrives here, before anything is sent
+        if asyncio.current_task().cancelling():
+            await asyncio.sleep(0)
+        before = asyncio.current_task().cancelling()
 
         candidates, served = self._resolve(role, grade)   # read once: a later set_grade does not touch this request
         # if every model is cooling down when the request starts, it tries them anyway; otherwise each model's breaker
@@ -348,16 +390,17 @@ class Router:
                         started = self._clock()
                         failed = dict(cost=None)
                         try:
-                            response = await asyncio.wait_for(
-                                _call(self.transports[spec.provider], spec, cred.secret, messages, room),
-                                spec.timeout)
+                            response, cancelled = await _call(self.transports[spec.provider], spec, cred.secret,
+                                                              messages, room, before)
+                            if cancelled and not isinstance(response, Response):
+                                raise asyncio.CancelledError()
                         except asyncio.CancelledError:
                             if owed:   # as above; a first try cancelled gives no verdict
                                 self.breaker.failure(key, mine)
                             self._record(attempts, attempt("cancelled", error="cancelled while the call was in flight",
                                                            duration_ms=self._ms(started), **failed))
                             raise
-                        except TimeoutError:
+                        except _TimedOut:
                             self.breaker.failure(key, mine)
                             self._record(attempts, attempt("timeout", error=f"no answer in {spec.timeout}s",
                                                            duration_ms=self._ms(started), **failed))
@@ -394,7 +437,7 @@ class Router:
                             log.warning("%s: response without usage; priced at %s", key,
                                         "the cost it reported" if valid_reported(response.reported_cost) else "zero")
                             response.usage = Usage()
-                        response.usage, unread = readable(response.usage)
+                        response.usage, unread = readable(copy.copy(response.usage))
                         if unread:
                             log.warning("%s: usage with no valid count for %s; read as zero", key, ", ".join(unread))
                         cost = cost_of(spec, response)
@@ -423,6 +466,12 @@ class Router:
                         request_cost += cost
                         done = dict(usage=response.usage, cost=cost, duration_ms=self._ms(started),
                                     over_reserved=over)
+                        if cancelled:   # the answer is paid, and nobody waits for it any more
+                            if owed:   # as above
+                                self.breaker.failure(key, mine)
+                            self._record(attempts, attempt("cancelled", error="cancelled while the call was in flight",
+                                                           **done))
+                            raise asyncio.CancelledError()
                         if not isinstance(response.text, str):
                             response.text = ""
 

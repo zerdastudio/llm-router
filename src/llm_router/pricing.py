@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import sys
 from dataclasses import fields
+from decimal import Decimal
 
 from .base import ModelSpec, Response, Usage
 
@@ -20,19 +21,22 @@ def price(spec: ModelSpec, usage: Usage) -> float:
     cache_read = spec.input_per_m if spec.cache_read_per_m is None else spec.cache_read_per_m
     cache_write = spec.input_per_m if spec.cache_write_per_m is None else spec.cache_write_per_m
     reasoning = spec.output_per_m if spec.reasoning_per_m is None else spec.reasoning_per_m
-    return (
+    cost = (
         usage.input * spec.input_per_m
         + usage.cache_read * cache_read
         + usage.cache_write * cache_write
         + usage.output * spec.output_per_m
         + usage.reasoning * reasoning
     ) / _PER
+    return min(cost, sys.float_info.max)   # a count can be too big to price: an endless cost could not be charged
 
 
 def valid_reported(reported) -> bool:
-    """A cost the provider reported that the router takes: a finite number, zero or more."""
+    """A cost the provider reported that the router takes: a finite number, zero or more (a Decimal too)."""
+    if isinstance(reported, Decimal) and not reported.is_finite():   # a Decimal NaN raises when it is compared
+        return False
     # compared, not asked of math.isfinite: that raises on a whole number too big for a float
-    return (isinstance(reported, (int, float)) and not isinstance(reported, bool)
+    return (isinstance(reported, (int, float, Decimal)) and not isinstance(reported, bool)
             and 0 <= reported <= sys.float_info.max)
 
 
@@ -125,7 +129,8 @@ def usage_from_openai(u: dict | None) -> Usage:
 
     `completion_tokens` normally includes the reasoning tokens reported in `completion_tokens_details`. Some
     compatible endpoints leave them out, and some report thinking only in `total_tokens`: the total tells. What it
-    has over prompt + completion was billed outside `completion_tokens`, and is counted as reasoning.
+    has over prompt + completion was billed outside `completion_tokens`, and is counted as reasoning. With no total,
+    more reasoning than completion tells the same: it cannot be inside.
 
     `prompt_tokens` includes the tokens read from the cache and written to it (`cached_tokens` and
     `cache_write_tokens` in `prompt_tokens_details`). Neither can take more of the prompt than is left.
@@ -140,6 +145,8 @@ def usage_from_openai(u: dict | None) -> Usage:
     written = min(_int(details.get("cache_write_tokens")), prompt - cached)
     reasoning = _int(_table(u.get("completion_tokens_details")).get("reasoning_tokens"))
     outside = max(total - prompt - completion, 0)
+    if not total and reasoning > completion:
+        outside = reasoning
     reasoning = max(reasoning, outside)
     visible = max(completion + outside - reasoning, 0)
     return Usage(input=prompt - cached - written, cache_read=cached, cache_write=written, output=visible,

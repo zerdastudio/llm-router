@@ -45,13 +45,17 @@ class JsonlLedger:
             f.write(start + json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def _summable(value) -> bool:
+    """A number that can go into a sum: not true or false, NaN, endless, or a whole number too big for a float."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= sys.float_info.max
+
+
 def _read(row) -> tuple[str, str, str, float | None, float]:
     """Provider, model, outcome, cost and duration of one row; ValueError when it is JSON, but not an attempt."""
     if isinstance(row, dict):
         names = [row.get(name) for name in ("provider", "model", "outcome")]
         cost, ms = row.get("cost"), row.get("duration_ms", 0)
-        if (all(isinstance(name, str) for name in names) and isinstance(ms, (int, float))
-                and (cost is None or isinstance(cost, (int, float)))):
+        if all(isinstance(name, str) for name in names) and _summable(ms) and (cost is None or _summable(cost)):
             return *names, cost, ms
     raise ValueError("it is not an attempt")
 
@@ -68,14 +72,14 @@ def summarize(path: str) -> list[dict]:
                 continue
             try:
                 provider, model, outcome, cost, ms = _read(json.loads(line.decode("utf-8")))
-            except ValueError as e:
+            except (ValueError, RecursionError) as e:   # RecursionError: JSON nested too deep
                 log.warning("%s line %d cannot be read, left out of the summary: %s", path, number, e)
                 continue
             r = rows[(provider, model)]
             r["attempts"] += 1
             if outcome == "ok":
                 r["ok"] += 1
-                r["ok_ms"] += ms
+                r["ok_ms"] = min(r["ok_ms"] + ms, sys.float_info.max)   # an endless sum has no average
             elif outcome != "retry_more_room":
                 r["failed"][outcome] += 1
             if cost is None:

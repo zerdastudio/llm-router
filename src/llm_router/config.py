@@ -19,8 +19,10 @@ import logging
 import math
 import os
 import re
+import sys
 import time
 import tomllib
+from datetime import date, time as time_of_day
 from typing import Iterable, Mapping
 
 from .base import GRADES, ModelSpec, check_grade
@@ -46,7 +48,7 @@ _READ_AS = {"fallback": (("", []),), "chain": (("", []),), "window_hours": (("",
 def _price(name: str, value, where: str) -> float | None:
     if value is None:
         return None
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value <= sys.float_info.max:
         raise ValueError(f"{where}: {name} must be a number >= 0, not {value!r}")
     return float(value)
 
@@ -166,7 +168,8 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
             if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 1):
                 raise ValueError(f"provider {name!r}: {limit} must be an integer >= 1, not {value!r}")
         max_wait = p.get("max_wait", 10.0)
-        if not isinstance(max_wait, (int, float)) or isinstance(max_wait, bool) or not 0 <= max_wait < math.inf:
+        if (not isinstance(max_wait, (int, float)) or isinstance(max_wait, bool)
+                or not 0 <= max_wait <= sys.float_info.max):
             raise ValueError(f"provider {name!r}: max_wait must be a number of seconds >= 0, not {max_wait!r}")
         if name not in transports and p.get("transport", "openai") not in ("openai", "anthropic"):
             raise ValueError(f"provider {name!r}: unknown transport {p.get('transport')!r} (use 'openai' or "
@@ -175,16 +178,21 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
         kind = p.get("transport")
         _require(kind is None or isinstance(kind, str), where, "transport", "a string", kind)
         url = p.get("base_url")   # or a URL object, which the SDK takes. An error says its type: it may hold a key
-        if isinstance(url, (int, float, Iterable)) and not isinstance(url, str):
+        if isinstance(url, (int, float, date, time_of_day, Iterable)) and not isinstance(url, str):
             raise ValueError(f"{where}: base_url must be a string, not a value of type {type(url).__name__}")
         param = p.get("max_tokens_param")
         _require(param is None or isinstance(param, str), where, "max_tokens_param", "a string", param)
+        _require(param not in ("model", "messages"), where, "max_tokens_param",
+                 "the name of the output limit, not of another argument of the call", param)
         reported = p.get("use_reported_cost")
         _require(reported is None or isinstance(reported, bool), where, "use_reported_cost", "true or false", reported)
         if kind == "anthropic" and name not in transports:
             for setting in ("max_tokens_param", "use_reported_cost"):
                 if p.get(setting):
                     warnings.append(f"{where}: {setting} does nothing with transport = 'anthropic'")
+            if str(url or "").rstrip("/").endswith("/v1"):
+                warnings.append(f"{where}: base_url ends in /v1, and the anthropic SDK adds /v1 itself: calls go to "
+                                "/v1/v1/messages; write it without")
         written = p.get("api_key_env", [])
         names = [written] if isinstance(written, str) else _names(written)
         if names is None:   # the value is not shown: it may hold the key itself
@@ -231,11 +239,8 @@ def build_router(conf: dict, *, env: Mapping[str, str], transports: Mapping[str,
     for name, (p, keys, limits, max_wait) in found.items():
         pools[name] = KeyPool(name, keys, rpm=limits[0], tpm=limits[1], rpd=limits[2], max_wait=max_wait,
                               clock=clock, shared=credentials)
-        chosen_transports[name] = transports.get(name) or _make_transport(name, p)
-        url = str(p.get("base_url") or "").rstrip("/")
-        if name not in transports and p.get("transport") == "anthropic" and url.endswith("/v1"):
-            warnings.append(f"provider {name!r}: base_url ends in /v1, and the anthropic SDK adds /v1 itself: calls "
-                            "go to /v1/v1/messages; write it without")
+        given = transports.get(name)   # a transport can be falsy (one with a length, say): only None is no transport
+        chosen_transports[name] = _make_transport(name, p) if given is None else given
 
     models: dict[str, ModelSpec] = {}
     for key, m in conf.get("models", {}).items():

@@ -87,6 +87,7 @@ def test_a_model_that_is_down_does_not_rest_a_key_another_one_needs(status, neig
                                       chain=("down", "good"), threshold=1)
     if neighbour != "none":
         router.models["other"] = ModelSpec("other", "p-down", "m", input_per_m=1.0, output_per_m=1.0)
+        router._chains["another role"] = ["other"]
     no_key(router, "good")
     router.breaker.failure("down")
     if neighbour == "open":

@@ -47,6 +47,11 @@ def _text_of(content: Any) -> str:
     return content or ""
 
 
+def _has_refusal(content: Any) -> bool:
+    """Whether one of the pieces of a message's `content` is a refusal."""
+    return isinstance(content, (list, tuple)) and any(_as_dict(p).get("type") == "refusal" for p in content)
+
+
 def _warn_unreadable(warned: set[tuple[str, str]], key: str, names: list[str]) -> None:
     """Say which numbers of a reply could not be read: once for each model and name, not once a call."""
     for name in names:
@@ -152,8 +157,10 @@ class OpenAICompatTransport:
         reason = getattr(choices[0], "finish_reason", None) if choices else None
         # content_filter: the provider withheld the answer, or stopped it halfway: about the request, not the model
         # error: a 200 whose generation broke off upstream
-        finish = {"length": "length", "content_filter": "refusal", "error": "error"}.get(reason, "stop")
-        if getattr(message, "refusal", None):
+        # insufficient_system_resource: DeepSeek's word for the same
+        finish = {"length": "length", "content_filter": "refusal", "error": "error",
+                  "insufficient_system_resource": "error"}.get(reason, "stop")
+        if getattr(message, "refusal", None) or _has_refusal(getattr(message, "content", None)):
             finish = "refusal"
         usage = _as_dict(getattr(reply, "usage", None))
         cost = reported_cost(usage) if self.use_reported_cost else None

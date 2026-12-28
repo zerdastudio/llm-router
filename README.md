@@ -115,7 +115,7 @@ git clone https://github.com/zerdastudio/llm-router
 cd llm-router
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest                    # 563 tests, offline, in about a second (the live ones are skipped without keys)
+pytest                    # 637 tests, offline, in about a second (the live ones are skipped without keys)
 python examples/demo.py   # the run above
 ```
 
@@ -168,8 +168,10 @@ read, such as one cut short when the process died while writing it, is left out,
    failed does not get the key until the cooldown ends, and is called meanwhile with another key of its provider, if
    one is free, or skipped for lack of a key. A model in service is one, of any role, whose breaker is closed, or open
    past its cooldown and waiting for its trial, which no request holds yet. A 429 always rests the key for every
-   model. A cancelled request is written to the ledger before the cancellation goes on; a cancellation inside the
-   transport, when nobody cancelled the request, is an error of that model like any other.
+   model. A request cancelled during a call is written to the ledger before the cancellation goes on; a cancellation inside the
+   transport, when nobody cancelled the request, is an error of that model like any other. The transport runs in the
+   task of the request: cancelling that task, from the transport too, cancels the request. An answer that comes all the
+   same is charged.
 5. **The answer.** It replaces the reservation with its real cost. An answer that is not a `Response` counts as
    a failure of that model; one without usage, or with a usage block that has no token count in it, is priced at
    zero (or at the cost its transport reported, if that is a valid one), with a warning. A count or a reported cost
@@ -281,7 +283,7 @@ print(result.grade)                                           # the grade whose 
 - **Usage is split the way providers bill it**: uncached input, cache reads, cache writes, visible output and
   reasoning tokens. Some OpenAI-compatible endpoints report thinking only in the total, or beside the
   completion tokens instead of inside them; what the total has over prompt and completion is counted as reasoning,
-  whatever it was.
+  whatever it was. With no total, more reasoning tokens than completion tokens are taken as beside them.
 - **The SDKs' own retries are off.** Retrying is the router's job, and every try shows in the ledger.
 - **Everything with a clock takes the clock as a parameter**, so rate limits, cooldowns, breakers and budget
   windows are tested to the second without waiting. `load_router(path, clock=...)` gives it to all of them.
@@ -317,6 +319,8 @@ print(result.grade)                                           # the grade whose 
   low, and the cap does not see the difference; too high when `total_tokens` can be read (what it has over the other
   counts is priced as reasoning) or when the count is one of cached tokens. There is one warning for each model and
   count; a reply with no count that can be read also gets, at each call, the warning of a reply without usage.
+- The timeout cancels the call and waits for the transport to end. A transport that catches that cancellation and gives
+  an answer all the same has answered, late: the answer is paid, so it is used like any other.
 - Any success of a model closes its breaker, also one that comes late, from a call sent before the breaker opened.
 - The rate limiter and the reservation measure a message written as blocks by its length as Python prints it, so they
   count more than its text: such a call can wait, or be refused by the cap, a little early.

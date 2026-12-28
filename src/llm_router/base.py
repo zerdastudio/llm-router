@@ -1,7 +1,7 @@
 """Data shapes shared by the router, the transports and the ledger."""
 from __future__ import annotations
 
-import math
+import sys
 from dataclasses import asdict, dataclass, field
 
 # The two positions of the grade switch: a role can give one chain for each, and the router serves the active one.
@@ -64,7 +64,7 @@ class ModelSpec:
 
 
 def _number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= sys.float_info.max
 
 
 def _integer(value) -> bool:

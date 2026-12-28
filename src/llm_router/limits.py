@@ -141,7 +141,7 @@ class KeyPool:
 
     async def acquire(self, tokens: int) -> Credential | None:
         model = _asking_for.get()
-        waited = 0.0
+        started, waited = self._clock(), 0.0
         while True:
             async with self._lock:
                 now = self._clock()
@@ -162,7 +162,9 @@ class KeyPool:
                 return None
             # Sleep outside the lock, so other requests can use keys that free up meanwhile.
             await self._sleep(soonest)
-            waited += soonest
+            # what passed, when it is more than what was asked: another wait counts from there. A key found free is
+            # taken even so, since a sleep always ends a little late
+            waited = max(waited + soonest, self._clock() - started)
 
     def give_back(self, cred: Credential, tokens: int) -> None:
         """Return what `acquire(tokens)` took from `cred`, for a call that was not sent after all."""

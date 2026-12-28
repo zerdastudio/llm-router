@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import time
 
 from .base import BudgetExhausted
@@ -82,9 +83,11 @@ class RoleBudget:
         """Hold `amount` for one call, or raise BudgetExhausted if it does not fit. With `free`, nothing is held and
         the call is never refused, even when the cap is full or passed."""
         self._roll()
+        if math.isnan(amount):   # it would pass any cap, and `reserved` would stay NaN after it
+            raise ValueError("the amount to reserve is not a number")
         amount = 0.0 if free else max(float(amount), 0.0)
-        # a sum that fills the cap exactly fits: the tolerance is a billionth of the cap
-        if not free and self.spent + self.reserved + amount > self.cap * (1 + 1e-9):
+        # a sum that fills the cap exactly fits: the tolerance is a billionth of the cap (and no cap becomes endless)
+        if not free and self.spent + self.reserved + amount > min(self.cap * (1 + 1e-9), sys.float_info.max):
             raise BudgetExhausted(role, self.spent, self.cap, self.resets_in(), needed=amount,
                                   reserved=self.reserved, attempts=attempts, window_s=self.window_s)
         if self._start is None:
