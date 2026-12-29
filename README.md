@@ -115,7 +115,7 @@ git clone https://github.com/zerdastudio/llm-router
 cd llm-router
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest                    # 637 tests, offline, in about a second (the live ones are skipped without keys)
+pytest                    # 664 tests (665 from Python 3.13 on), offline, in seconds (the live ones are skipped without keys)
 python examples/demo.py   # the run above
 ```
 
@@ -170,7 +170,9 @@ read, such as one cut short when the process died while writing it, is left out,
    past its cooldown and waiting for its trial, which no request holds yet. A 429 always rests the key for every
    model. A request cancelled during a call is written to the ledger before the cancellation goes on; a cancellation inside the
    transport, when nobody cancelled the request, is an error of that model like any other. The transport runs in the
-   task of the request: cancelling that task, from the transport too, cancels the request. An answer that comes all the
+   task of the request (up to Python 3.12, in a task of its own that the request waits for): cancelling that task, from
+   the transport too, cancels the request. In that task a transport cannot reset a `ContextVar` with a token that it got
+   from the caller. An answer that comes all the
    same is charged.
 5. **The answer.** It replaces the reservation with its real cost. An answer that is not a `Response` counts as
    a failure of that model; one without usage, or with a usage block that has no token count in it, is priced at

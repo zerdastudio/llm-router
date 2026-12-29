@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import logging
 import math
@@ -73,6 +74,116 @@ class _TimedOut(Exception):
     """The router's own timeout, kept apart from a TimeoutError the transport raises."""
 
 
+# Up to Python 3.12 an `asyncio.TaskGroup` with a failed child leaves `cancelling()` one too high on the task it ran in
+_COUNT_IS_WRONG = sys.version_info < (3, 13)
+
+
+def _from_anyio(e: asyncio.CancelledError) -> bool:
+    return bool(e.args) and str(e.args[0]).startswith(("Cancelled by cancel scope", "Cancelled via cancel scope"))
+
+
+# What cancels a task as a part of its own work, and is no request to stop it
+_MACHINERY = ("asyncio.taskgroups", "asyncio.timeouts", "anyio.")
+
+
+class _Calling(asyncio.Task):
+    """The task of a call, that knows who cancels it. `stopped`: someone who wants it to end, not a TaskGroup or a
+    timeout at work inside it. `just_now`: in this turn of the loop, or in the one before."""
+    stopped = just_now = False
+
+    def cancel(self, msg=None):
+        if not sys._getframe(1).f_globals.get("__name__", "").startswith(_MACHINERY):
+            self.stopped = self.just_now = True
+            loop = self.get_loop()
+            loop.call_soon(loop.call_soon, self._later)
+        return super().cancel(msg)
+
+    def _later(self):
+        self.just_now = False
+
+    def pass_on(self):
+        """A cancellation of the caller's. At the end of `asyncio.run`, or when a service stops, every task is
+        cancelled at once, this one too: a second time would cut its cleanup."""
+        if not self.just_now:
+            super().cancel()
+
+
+async def _end_cancelled(cause: BaseException | None = None):
+    """Raise the caller's cancellation again, after someone took it. A scope of anyio knows its own by the message, and
+    sends it again at the next turn of the loop: it comes out here, or a new one does."""
+    await asyncio.sleep(0)
+    raise asyncio.CancelledError() from cause
+
+
+async def _in_scope(scope, work):
+    with scope:
+        return await work()
+    raise asyncio.CancelledError()   # the scope was cancelled, and took the CancelledError
+
+
+async def _call_apart(transport: Transport, spec: ModelSpec, secret: str, messages: list[dict], room: int,
+                      before: int):
+    """`_call` where a TaskGroup of the transport's own can pass for a cancellation of the request. The transport runs
+    in a task apart, so a cancellation that arrives here is the request's. What the request's own task gave the
+    transport is kept:
+
+    - each cancellation is passed on, if the task has not had it already. A scope of anyio repeats its own until the
+      task ends, and spares a shielded cleanup, as that of the SDKs' connections: it cannot see a shield in another
+      task, so the call has a scope of its own, and that one is cancelled;
+    - what the transport writes in context variables is there for the caller;
+    - a transport that cancels its own task cancels the request."""
+    clock = asyncio.timeout(spec.timeout)
+
+    async def call():
+        error = None
+        try:
+            async with clock:
+                try:
+                    return await transport(spec, secret, messages, room)
+                except Exception as e:   # kept: a TimeoutError out of the block is the router's own
+                    error = e
+        except TimeoutError as e:
+            raise _TimedOut() from e
+        raise error
+
+    context = contextvars.copy_context()
+    anyio = sys.modules.get("anyio")   # never imported here: without it, no scope of its can be around the request
+    scope = anyio.CancelScope() if anyio else None
+    calling = _Calling(_in_scope(scope, call) if scope else call(), context=context)
+    cancelled = None
+    while not calling.done():
+        try:
+            await asyncio.wait({calling})
+        except asyncio.CancelledError as e:
+            if scope and _from_anyio(e):
+                scope.cancel()
+            else:
+                calling.pass_on()
+            cancelled = cancelled or e
+    for var, value in context.items():
+        if var.get(calling) is not value:   # `calling`: a default that no variable holds
+            var.set(value)
+    error = None if calling.cancelled() else calling.exception()
+    if cancelled is not None or asyncio.current_task().cancelling() > before:   # or asked, and not delivered yet
+        if error is None and not calling.cancelled():
+            return calling.result(), True
+        if cancelled is None:
+            await _end_cancelled(error)
+        raise cancelled from error
+    if calling.cancelled():
+        if clock.expired():   # and the count, too high, kept the timeout from saying so
+            raise _TimedOut()
+        if calling.stopped and calling.cancelling():
+            raise asyncio.CancelledError()
+        try:
+            calling.result()
+        except asyncio.CancelledError as e:
+            raise _RaisedInside(e) from e
+    if error is not None:
+        raise error
+    return calling.result(), False
+
+
 async def _call(transport: Transport, spec: ModelSpec, secret: str, messages: list[dict], room: int, before: int):
     """One call, within the model's timeout: what the transport gave, and whether the request was cancelled meanwhile.
 
@@ -80,7 +191,11 @@ async def _call(transport: Transport, spec: ModelSpec, secret: str, messages: li
     holds only there. `cancelling()` counts the cancellations of that task, and `before` is its count when the request
     started. A new one is the request's, whatever the transport made of it, and an answer that came all the same is
     given back to be charged. A CancelledError with none new is a failure of this call. A transport that answers after
-    its timeout has cancelled it has answered too."""
+    its timeout has cancelled it has answered too.
+
+    Up to Python 3.12 that count cannot be trusted: see `_call_apart`."""
+    if _COUNT_IS_WRONG:
+        return await _call_apart(transport, spec, secret, messages, room, before)
     task = asyncio.current_task()
     response = error = None
     try:
@@ -98,7 +213,7 @@ async def _call(transport: Transport, spec: ModelSpec, secret: str, messages: li
     cancelled = task.cancelling() > before
     if error is not None:
         if cancelled:
-            raise asyncio.CancelledError() from error
+            await _end_cancelled(error)
         raise error
     return response, cancelled
 
@@ -393,7 +508,7 @@ class Router:
                             response, cancelled = await _call(self.transports[spec.provider], spec, cred.secret,
                                                               messages, room, before)
                             if cancelled and not isinstance(response, Response):
-                                raise asyncio.CancelledError()
+                                await _end_cancelled()
                         except asyncio.CancelledError:
                             if owed:   # as above; a first try cancelled gives no verdict
                                 self.breaker.failure(key, mine)
@@ -471,7 +586,7 @@ class Router:
                                 self.breaker.failure(key, mine)
                             self._record(attempts, attempt("cancelled", error="cancelled while the call was in flight",
                                                            **done))
-                            raise asyncio.CancelledError()
+                            await _end_cancelled()
                         if not isinstance(response.text, str):
                             response.text = ""
 

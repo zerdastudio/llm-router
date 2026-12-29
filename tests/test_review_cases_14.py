@@ -141,6 +141,7 @@ def test_an_answer_in_the_same_turn_as_the_cancellation_is_charged():
     run(go())
 
 
+@pytest.mark.skipif(sys.version_info < (3, 13), reason="in a task of its own there: see test_review_cases_15")
 def test_the_transport_runs_in_the_task_of_the_request():    # guard
     """The shield of an anyio scope, around the cleanup of the SDKs' connections, holds only there."""
     async def go():

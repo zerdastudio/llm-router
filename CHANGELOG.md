@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.1.5 (December 2026)
+
+Two fixes, for what 2.1.4 changed in cancellations. Both are for a transport of your own: in our tests the SDKs behind
+the transports of the library did not meet either.
+
+- **When a transport uses `asyncio.TaskGroup` and a request inside it failed, on Python 3.11 and 3.12 the whole
+  request ended with `CancelledError`**, though nobody had cancelled it: the chain did not go on, and an answer that
+  the transport gave all the same was lost (its cost was charged). Now the failure is an error of that model, and
+  the answer is used.
+- For this, on 3.11 and 3.12 a transport, those of the library too, runs in a task of its own. What it writes in a
+  `ContextVar` is still there for the caller, but it cannot reset one with a token that it got from the caller.
+- **When a timeout of anyio around a request expired, and the transport made an error or an answer of that
+  cancellation, a `CancelledError` got out of the timeout** and ended the task of the caller, on every Python. Now the
+  timeout catches it and the program goes on. The answer is still charged.
+
 ## 2.1.4 (December 2026)
 
 On Python 3.11 a transport now runs in the task of its request, as it already did on 3.12 and later.
