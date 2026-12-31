@@ -36,21 +36,23 @@ use_reported_cost = true      # OpenRouter puts the real cost in the usage block
 
 [models.gpt-small]
 provider = "openai"
-model = "gpt-4o-mini"
-input_per_m = 0.15
-output_per_m = 0.60
-cache_read_per_m = 0.075
-# cache_write_per_m = 0.19    # set it if the price list has one: recent models write to the cache by themselves
+model = "gpt-6-luna"
+input_per_m = 0.10
+output_per_m = 0.50
+cache_read_per_m = 0.01
+cache_write_per_m = 0.125     # recent models write to the cache by themselves
+max_output_tokens = 2048      # this model thinks before it writes, and the thinking counts here
+output_ceiling = 8192         # one retry with this much room if it spends everything thinking
 
 [models.claude]
 provider = "anthropic"
-model = "claude-sonnet-4-5"
-input_per_m = 3.0
-output_per_m = 15.0
-cache_read_per_m = 0.30
-cache_write_per_m = 3.75
+model = "claude-sonnet-5-6"
+input_per_m = 2.0
+output_per_m = 10.0
+cache_read_per_m = 0.10
+cache_write_per_m = 2.50
 max_output_tokens = 2048
-output_ceiling = 8192         # one retry with this much room if it spends everything thinking
+output_ceiling = 8192
 timeout = 120
 
 [models.router-cheap]
