@@ -115,7 +115,7 @@ git clone https://github.com/zerdastudio/llm-router
 cd llm-router
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest                    # 664 tests (665 from Python 3.13 on), offline, in seconds (the live ones are skipped without keys)
+pytest                    # 799 tests (791 from Python 3.13 on), offline, in seconds (the live ones are skipped without keys)
 python examples/demo.py   # the run above
 ```
 
@@ -157,8 +157,10 @@ read, such as one cut short when the process died while writing it, is left out,
 3. **A key.** For each model, a key of its provider that is not cooling down, for every model or for this one
    (step 4), and has room in its requests-per-minute, tokens-per-minute and requests-per-day buckets. Keys are used in
    turn. If none is free, the router waits for the next refill when it is close (`max_wait`), and otherwise skips the
-   model; it never waits for a key that is cooling down. A retry with more room (step 5) may use a key that cools down
-   for its model only.
+   model; it never waits for a key that is cooling down. A request already waiting for a key that is then put on a
+   cooldown looks again at once (not in a pool with a `sleep` of your own: see Limits): it takes another key, goes on
+   waiting (also for a key that is cooling down, if it will have rested by the time it has room), or skips the model.
+   A retry with more room (step 5) may use a key that cools down for its model only.
 4. **The call**, with a timeout. An error or a timeout moves on to the next model, and frees the reservation. A 429,
    or any 5xx except 501, also puts that key on a cooldown for every model (the provider's `retry-after`, when it
    sends one, in seconds or as a date; one that is not a finite number of seconds, zero or more, counts as not sent;
@@ -171,15 +173,17 @@ read, such as one cut short when the process died while writing it, is left out,
    model. A request cancelled during a call is written to the ledger before the cancellation goes on; a cancellation inside the
    transport, when nobody cancelled the request, is an error of that model like any other. The transport runs in the
    task of the request (up to Python 3.12, in a task of its own that the request waits for): cancelling that task, from
-   the transport too, cancels the request. In that task a transport cannot reset a `ContextVar` with a token that it got
-   from the caller. An answer that comes all the
-   same is charged.
-5. **The answer.** It replaces the reservation with its real cost. An answer that is not a `Response` counts as
-   a failure of that model; one without usage, or with a usage block that has no token count in it, is priced at
-   zero (or at the cost its transport reported, if that is a valid one), with a warning. A count or a reported cost
-   that is there and cannot be read (`"1,000"`, a negative number) is not used. The built-in transports say so once for
-   each model and number; a count that cannot be read in the `Usage` of a transport of your own is read as zero, with a
-   warning of the router at each call. Then:
+   the transport too, cancels the request, even if the transport then answers or raises an error of its own (not if it
+   takes the cancellation back with `uncancel()`). In that task a transport cannot reset a `ContextVar` with a token
+   that it got from the caller. An answer that comes all the same is charged.
+5. **The answer.** It replaces the reservation with its real cost. An answer that is not a `Response` counts as a
+   failure of that model; one without usage (`Response(text)`, or `usage=None`), or with a usage block that has no
+   token count in it, is priced at zero (or at the cost its transport reported, if that is a valid one), with a
+   warning at each call (none for a `Response(text, reported_cost=...)`, if that cost is valid; `usage=None` beside it
+   has the warning). A transport whose calls really use no tokens says so with `Usage()`. A count or a reported cost
+   that is there and cannot be read (`"1,000"`, a negative number) is not used. The built-in transports say so once
+   for each model and number; a count that cannot be read in the `Usage` of a transport of your own is read as zero,
+   with a warning of the router at each call. Then:
    - a refusal moves on (a refusal is about the request, so it does not count against the model: like any
      answer, it ends a run of failures). A reply stopped by the provider's content filter is a refusal too, and the
      text it had written is dropped;
@@ -326,6 +330,17 @@ print(result.grade)                                           # the grade whose 
 - Any success of a model closes its breaker, also one that comes late, from a call sent before the breaker opened.
 - The rate limiter and the reservation measure a message written as blocks by its length as Python prints it, so they
   count more than its text: such a call can wait, or be refused by the cap, a little early.
+- A window lasts exactly its length. When it ends with calls in flight, the next one starts at that moment, and what
+  those calls cost is counted in the window in which they end: one that ends just before the end of a window takes room
+  from it only for what is left of it. If they all end without a cost, that window ends with them.
+- The router copies an answer and its `Usage` as soon as the transport returns them. A transport of your own that fills
+  one `Usage` object for every call, and awaits something between filling it and returning it, still mixes the counts of
+  calls made at the same time: make a new one for each call.
+- From Python 3.13 on, a timeout of aiohttp up to 3.10.7, or of async_timeout up to 4.0.2, that expires inside a
+  transport of your own ends the whole request with `CancelledError`, and no other model is tried: those releases cancel
+  the task and do not take it back. Update them.
+- A `KeyPool` with a `sleep` of your own, or with credentials that are not the library's, sees a key put on a cooldown
+  only when its sleep ends.
 - Token counts for the rate limiter are estimated (about four characters a token) before the call.
 - Text only: no streaming, no tool calls, no structured-output validation.
 - The test suite runs offline: in CI the transports run against stand-in SDK clients. The live check is

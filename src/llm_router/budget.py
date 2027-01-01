@@ -32,9 +32,10 @@ class RoleBudget:
     that counts far more input tokens than expected can still take the spending a little past the cap.
 
     The window starts with the first call reserved in it, or when the previous one ends while calls are still in
-    flight (they settle into it), or with a cost charged while no window is running. `spent` is the spending of the
-    current window: reading it, or charging a cost, looks at the clock first. No method awaits, so concurrent tasks
-    on one event loop cannot interleave inside them.
+    flight (they settle into it: it starts at that moment, whenever somebody looks; if they all end without a cost, it
+    ends with the last), or with a cost charged while no window is running. `spent` is the spending of the current
+    window: reading it, or charging a cost, looks at the clock first. No method awaits, so concurrent tasks on one
+    event loop cannot interleave inside them.
     """
 
     def __init__(self, cap_usd: float, window_s: float | None = 86400.0, clock: Clock = time.monotonic):
@@ -49,14 +50,48 @@ class RoleBudget:
         self.reserved = 0.0
         self._held = 0   # reservations still open: when none is left, `reserved` is exactly zero
         self._start: float | None = None
+        # the windows that follow one another while calls are in flight are counted from the first, so that where they
+        # end does not depend on how often somebody looks, not even by a float remainder
+        self._first: float | None = None
+        self._passed = 0.0
         self._clock = clock
 
     def _roll(self) -> None:
-        if self.window_s is not None and self._start is not None and self._clock() - self._start >= self.window_s:
-            self._spent = 0.0
-            # Calls still in flight keep their reservations and settle into the new window: if there are any, that
-            # window starts now, so it has an end; if not, it starts with the next call reserved.
-            self._start = self._clock() if self._held else None
+        if self.window_s is None or self._start is None:
+            return
+        now = self._clock()
+        # the second: a window too short to move a clock that is far from 0 lasts until the clock moves
+        if now < self._end(self._passed) or now <= self._start:
+            return
+        self._spent = 0.0
+        # Calls still in flight keep their reservations and settle into the new window: if there are any, that window
+        # started when the other ended, not when this method noticed, and so on for each one that passed since; if
+        # not, it starts with the next call reserved. Calls are added only after this method has run, so those held now
+        # were held all along. One can have gone without it, by `release`: if it was the last, it cost nothing, and a
+        # window that had started for it would have closed with it.
+        if not self._held:
+            self._start = None
+            return
+        passed = (now - self._first) // self.window_s   # can be one off: 0.5 // 0.1 is 4
+        if now >= self._end(passed):
+            passed += 1
+        elif now < self._end(passed - 1):
+            passed -= 1
+        self._passed = max(passed, self._passed + 1)
+        self._start = self._end(self._passed - 1)
+
+    def _end(self, passed: float) -> float:
+        """When the window after `passed` others ends."""
+        return self._first + (passed + 1) * self.window_s
+
+    def _open(self) -> None:
+        self._start = self._first = self._clock()
+        self._passed = 0.0
+
+    def _close_if_empty(self) -> None:
+        """A window that started by itself, for calls in flight that then cost nothing, is no window."""
+        if self._passed and self._start is not None and not self._held and not self._spent:
+            self._start = None
 
     @property
     def spent(self) -> float:
@@ -73,7 +108,7 @@ class RoleBudget:
         self._roll()
         if self.window_s is None or self._start is None:
             return None
-        return max(self._start + self.window_s - self._clock(), 0.0)
+        return max(self._end(self._passed) - self._clock(), 0.0)
 
     def is_open(self) -> bool:
         self._roll()
@@ -91,7 +126,7 @@ class RoleBudget:
             raise BudgetExhausted(role, self.spent, self.cap, self.resets_in(), needed=amount,
                                   reserved=self.reserved, attempts=attempts, window_s=self.window_s)
         if self._start is None:
-            self._start = self._clock()
+            self._open()
         self.reserved += amount
         self._held += 1
         return Reservation(amount)
@@ -101,15 +136,18 @@ class RoleBudget:
             reservation.open = False
             self._held -= 1
             self.reserved = max(self.reserved - reservation.amount, 0.0) if self._held > 0 else 0.0
+            self._close_if_empty()
 
     def settle(self, reservation: Reservation, cost: float) -> None:
-        """The call came back: free its reservation and charge what it really cost."""
-        self.release(reservation)
-        self.add(cost)
+        """The call came back: charge what it really cost and free its reservation."""
+        try:
+            self.add(cost)   # first, while the call is held: if its window has ended, another has followed it
+        finally:
+            self.release(reservation)
 
     def add(self, cost: float) -> None:
         if cost and isinstance(cost, (int, float)) and math.isfinite(cost) and cost > 0:
             self._roll()   # a cost never goes into a window that has ended
             self._spent += cost
             if self._start is None:
-                self._start = self._clock()   # a cost with no window running opens one, so it expires in turn
+                self._open()   # a cost with no window running opens one, so it expires in turn

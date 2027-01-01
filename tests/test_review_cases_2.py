@@ -24,7 +24,7 @@ def test_a_call_that_ends_after_its_window_opens_the_next_one():
     held = budget.reserve("r", 1.0)
     clock.advance(150)                    # the call comes back after the window it was reserved in
     budget.settle(held, 0.6)
-    assert budget.resets_in() == pytest.approx(100)   # its cost opened a window: it was None ("never") in 2.1.0
+    assert budget.resets_in() == pytest.approx(50)    # into the one that began at 100: it was None ("never") in 2.1.0
     with pytest.raises(BudgetExhausted):
         budget.reserve("r", 0.5)
     clock.advance(100)
@@ -437,14 +437,14 @@ def test_a_window_rolled_while_calls_are_in_flight_has_an_end():
     clock.t = 150.0                     # the window ends with both calls in flight
     with pytest.raises(BudgetExhausted) as refused:
         budget.reserve("r", 0.5)
-    assert refused.value.resets_in == pytest.approx(100)   # "never" in 2.1.1's first draft
+    assert refused.value.resets_in == pytest.approx(50)    # "never" in 2.1.1's first draft
     clock.t = 250.0
     budget.settle(first, 0.45)
     clock.t = 260.0
     budget.settle(second, 0.45)
     with pytest.raises(BudgetExhausted) as refused:
         budget.reserve("r", 0.45)
-    assert refused.value.resets_in == pytest.approx(250 + 100 - 260)   # the late costs opened a window at 250
+    assert refused.value.resets_in == pytest.approx(300 - 260)   # the third window began at 200
     clock.t = 251.0 + 100
     budget.reserve("r", 0.45)
 

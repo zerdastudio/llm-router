@@ -32,6 +32,11 @@ def _check_limits(rpm, tpm, rpd) -> None:
             raise ValueError(f"{name} must be at least 1, or None for no limit, not {value!r}")
 
 
+def _end(wait: asyncio.Future, woken: bool) -> None:
+    if not wait.done():
+        wait.set_result(woken)
+
+
 class TokenBucket:
     """`capacity` units per `per_seconds`, refilled continuously (not reset at a fixed hour)."""
 
@@ -67,6 +72,24 @@ class TokenBucket:
         self.level = min(self.capacity, self.level + amount)
 
 
+def _waits_of(cred) -> set:
+    """The waits that count on this key. None for a credential of the user's own, whatever the names in it: its rest is
+    seen when the sleep ends. So for a subclass with an `__init__` of its own, that has no set of them."""
+    waits = getattr(cred, "_waits", None) if isinstance(cred, Credential) else None
+    return waits if isinstance(waits, set) else set()
+
+
+def _wake(cred) -> None:
+    """The key has just been put to rest, for every model or for one: who waits for it looks again."""
+    waits = _waits_of(cred)
+    pending = [wait for wait in list(waits) if isinstance(wait, asyncio.Future)]
+    waits.difference_update(pending)   # who looks again signs up again: one wake is enough
+    for wait in pending:
+        loop = wait.get_loop()
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(_end, wait, True)
+
+
 @dataclass
 class Credential:
     name: str
@@ -77,6 +100,8 @@ class Credential:
     cooldown_until: float = 0.0
     # model key -> the time until which this key rests for that model only, the other models using it meanwhile
     model_cooldowns: dict[str, float] = field(default_factory=dict, repr=False)
+    # the waits of `KeyPool.acquire` that count on this key, of every pool that shares it
+    _waits: set[asyncio.Future] = field(default_factory=set, init=False, repr=False, compare=False)
 
     def _needs(self, tokens: int):
         return [(b, n) for b, n in ((self.requests_minute, 1), (self.tokens_minute, tokens), (self.requests_day, 1))
@@ -109,7 +134,10 @@ class KeyPool:
 
     `acquire` reserves the estimated tokens before the call. When no key is free now, it waits for the earliest
     refill if that comes within `max_wait` seconds; it never waits out a cooldown after an error, and it gives up
-    (returns None) instead of waiting longer. A key that rests for one model only (`cooldown_for_model`) is passed over,
+    (returns None) instead of waiting longer. A key that is put to rest during the wait ends it: `acquire` looks again
+    at once, and takes another key, goes on waiting (also for this one, if it will have rested by the time it has room),
+    or gives up. (With a `sleep` of your own it looks again
+    when that sleep ends.) A key that rests for one model only (`cooldown_for_model`) is passed over,
     the same way, when the Router asks for a key for that model; the other models use it meanwhile.
 
     The limits belong to the key itself, not to its name: the same secret listed twice is one credential. Pools
@@ -141,30 +169,59 @@ class KeyPool:
 
     async def acquire(self, tokens: int) -> Credential | None:
         model = _asking_for.get()
-        started, waited = self._clock(), 0.0
+        started, waited, admitted = self._clock(), 0.0, False
+        kept = set()   # the keys waited for though they rest, by id
         while True:
             async with self._lock:
-                now = self._clock()
                 soonest = math.inf
                 count = len(self.credentials)
                 for i in range(count):
                     index = (self._next + i) % count
                     cred = self.credentials[index]
-                    if cred.cooldown_until > now or cred.model_cooldowns.get(model, 0.0) > now:
+                    wait = cred.wait_for(tokens)   # before the rest: both count down, and the two are compared
+                    rest = max(cred.cooldown_until, cred.model_cooldowns.get(model, 0.0)) - self._clock()
+                    if rest > 0:
+                        # who has been let in to wait stays, if the key will have rested by the time it has room (the
+                        # two can be the same moment, but for a remainder), and takes it when it has rested: also if
+                        # it is woken when there is room already, and that remainder is left
+                        if admitted and rest <= wait + _NO_WAIT_S and (wait > 0 or id(cred) in kept):
+                            kept.add(id(cred))
+                            soonest = min(soonest, max(wait, rest))
                         continue
-                    wait = cred.wait_for(tokens)
                     if wait == 0:
                         cred.take(tokens)
                         self._next = (index + 1) % count
                         return cred
                     soonest = min(soonest, wait)
-            if soonest == math.inf or waited + soonest > self.max_wait:
+            # the tolerance: what is left of a wait that was let in, summed again, can differ by a float remainder
+            if soonest == math.inf or waited + soonest > self.max_wait + (_NO_WAIT_S if admitted else 0.0):
                 return None
             # Sleep outside the lock, so other requests can use keys that free up meanwhile.
-            await self._sleep(soonest)
+            admitted = True
+            if await self._pause(soonest):   # woken before its time: only what passed counts
+                waited = max(waited, self._clock() - started)
+                continue
             # what passed, when it is more than what was asked: another wait counts from there. A key found free is
             # taken even so, since a sleep always ends a little late
             waited = max(waited + soonest, self._clock() - started)
+
+    async def _pause(self, seconds: float) -> bool:
+        """Sleep for `seconds`, or until a key of the pool is put to rest: then True."""
+        if self._sleep is not asyncio.sleep:   # one of the user's cannot be cut short, short of a task of its own
+            await self._sleep(seconds)
+            return False
+        loop = asyncio.get_running_loop()
+        wait = loop.create_future()
+        timer = loop.call_later(seconds, _end, wait, False)
+        signed = [_waits_of(cred) for cred in self.credentials]
+        for waits in signed:
+            waits.add(wait)
+        try:
+            return await wait
+        finally:
+            timer.cancel()
+            for waits in signed:
+                waits.discard(wait)
 
     def give_back(self, cred: Credential, tokens: int) -> None:
         """Return what `acquire(tokens)` took from `cred`, for a call that was not sent after all."""
@@ -172,10 +229,12 @@ class KeyPool:
 
     def cooldown(self, cred: Credential, seconds: float) -> None:
         cred.cooldown_until = max(cred.cooldown_until, self._clock() + max(seconds, 0.0))
+        _wake(cred)
 
     def cooldown_for_model(self, cred: Credential, model: str, seconds: float) -> None:
         """Rest the key for `seconds` for `model` only: the other models go on using it. `cooldown` is not called."""
         cred.model_cooldowns[model] = max(cred.model_cooldowns.get(model, 0.0), self._clock() + max(seconds, 0.0))
+        _wake(cred)
 
 
 CLOSED, PROBE = "closed", "probe"

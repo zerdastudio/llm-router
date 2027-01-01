@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 
 # The two positions of the grade switch: a role can give one chain for each, and the router serves the active one.
 GRADES = ("premium", "standard")
@@ -86,12 +86,33 @@ class Usage:
         return self.input + self.cache_read + self.cache_write + self.output + self.reasoning
 
 
+def _not_given() -> Usage:
+    """The usage of a `Response` made without one: all zeros, and the router can tell it from zeros that were given."""
+    usage = Usage()
+    usage._not_given = True
+    return usage
+
+
+def has_usage(response: "Response") -> bool:
+    """Whether the transport gave a usage: not None, and not the default left as it was (one filled in later is)."""
+    usage = response.usage
+    if not isinstance(usage, Usage):
+        return False
+    if not getattr(usage, "_not_given", False):
+        return True
+    # read one by one, not compared with `Usage()`: a transport can have written anything there, and False equals 0
+    counts = [getattr(usage, f.name) for f in fields(Usage)]
+    return not all(type(n) is int and n == 0 for n in counts)
+
+
 @dataclass
 class Response:
     """What a transport returns for one call."""
 
     text: str
-    usage: Usage | None = field(default_factory=Usage)   # None: the provider sent none (priced at zero, warned)
+    # None, or left out: the provider sent none (priced at zero, warned; left out beside a valid `reported_cost`, it is
+    # not missed). `Usage()` says that it was zero.
+    usage: Usage | None = field(default_factory=_not_given)
     # "stop" | "length" (cut short by the output room) | "context" (cut short by the context window: more room would
     # not help) | "refusal" | "error" (the provider answered, but its generation broke off)
     finish: str = "stop"

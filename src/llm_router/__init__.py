@@ -9,7 +9,7 @@ from .pricing import price
 from .router import Router
 from .transports import AnthropicTransport, Delay, FakeTransport, OpenAICompatTransport, Transport
 
-__version__ = "2.1.5"
+__version__ = "2.1.6"
 
 __all__ = [
     "GRADES", "Attempt", "BudgetExhausted", "ChainExhausted", "ModelSpec", "Response", "Result", "RouterError",

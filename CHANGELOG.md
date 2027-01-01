@@ -1,5 +1,44 @@
 # Changelog
 
+## 2.1.6 (2027-01-01)
+
+Fixes from a review of 2.1.5.
+
+- **A request that was waiting for a key did not notice that the key had been put on a cooldown** (after a 429, say):
+  it waited to the end, up to `max_wait` (10 seconds unless you set it), and only then went on to the next model, while
+  a new request went on at once. It now looks again as soon as the key is put to rest, and stays only if the key will
+  have rested by the time it has room. (A `KeyPool` with a `sleep` of your own still sees the cooldown only when that
+  sleep ends.) Who was affected: roles whose provider has `rpm`, `tpm` or `rpd`. The sign: requests up to `max_wait`
+  slower than the others right after a 429 or a 5xx, with a `no_capacity` row for that provider. The row alone is no
+  sign: a request that starts during the cooldown writes the same one, at once.
+- **The window of a role's cap could start at two different times**, when it ended with a call in flight: at that
+  moment if something read `spent` (or asked the budget anything) then, otherwise only when somebody did, so a role
+  could be refused for up to one more window. The next window now starts when the one before ends, whoever looks. So
+  the cost of a call that ends late stays in the cap until the end of that window, no longer for a whole one from its
+  arrival. Who was affected: roles with a window and calls in flight when it ends. The sign, if you log
+  `BudgetExhausted` (a refusal writes no row in the ledger): a `resets_in` close to the whole window, after a call that
+  ended late.
+- **An answer made by a transport of your own without `usage` (`Response(text)`) was priced at zero and nothing said
+  so**; only `usage=None` had the warning. Both have it now, at each call, unless the answer has a valid `reported_cost`
+  (then only `usage=None` has it, as before). If your calls really use no tokens, return `Response(text, Usage())`. The
+  transports of the library always say whether there was a usage. The sign: `ok` rows with every count at 0 and cost 0;
+  look in your transport for a `Response` made without `usage`.
+- **On Python 3.11 and 3.12, a transport of your own that uses one `Usage` (or `Response`) object for every call mixed
+  the counts of calls made at the same time**, and so their costs and the cap. The router now copies them as soon as the
+  transport returns. The sign: rows of different answers, at the same time, with the same counts.
+- **On Python 3.11 and 3.12, when a transport cancelled its own task, caught that cancellation and then answered or
+  raised an error, the request went on**, and could pay a second model. It now ends with `CancelledError`, as from
+  Python 3.13 on, and an answer is charged. This holds for a library used by the transport too, if it cancels the task
+  and does not take that back with `uncancel()`: if yours does, requests that used to get an answer now end cancelled.
+  The timeouts of aiohttp and async_timeout are known, and go on being an error of that model, also in the releases
+  that do not take it back (aiohttp up to 3.10.7, async_timeout up to 4.0.2). The ledger does not tell the rows of
+  such a cancellation from others: look in your transport for a `CancelledError` that is caught.
+- On the same two Pythons, an answer given in the same step as such a cancellation was lost, with its cost: the row
+  says `cancelled`, or `error` if the cancellation was taken back, and its cost is unknown. It is now charged, and
+  used if the cancellation was taken back.
+- Packaging: the license is written in the form that setuptools asks for (`license = "MIT"`), because it supports the
+  old one only until 18 February 2027. Building from source takes setuptools 77.0.3 or later, which pip gets by itself.
+
 ## 2.1.5 (December 2026)
 
 Two fixes, for what 2.1.4 changed in cancellations. Both are for a transport of your own: in our tests the SDKs behind

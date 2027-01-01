@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import Callable, Iterable
 
 from .base import (GRADES, Attempt, BudgetExhausted, ChainExhausted, ModelSpec, Response, Result, TransportError,
-                   UnknownRole, Usage, check_grade)
+                   UnknownRole, Usage, check_grade, has_usage)
 from .budget import RoleBudget
 from .limits import CLOSED, NO_PROBE, PROBE, CircuitBreaker, Clock, KeyPool, _asking_for
 from .pricing import cost_of, readable, valid_reported, worst_case
@@ -82,21 +82,35 @@ def _from_anyio(e: asyncio.CancelledError) -> bool:
     return bool(e.args) and str(e.args[0]).startswith(("Cancelled by cancel scope", "Cancelled via cancel scope"))
 
 
-# What cancels a task as a part of its own work, and is no request to stop it
-_MACHINERY = ("asyncio.taskgroups", "asyncio.timeouts", "anyio.")
+# What cancels a task as a part of its own work, and is no request to stop it: of aiohttp, its timeouts only
+_MACHINERY = ("asyncio.taskgroups", "asyncio.timeouts", "anyio", "aiohttp.helpers", "async_timeout")
+
+
+def _by_machinery() -> bool:
+    name = sys._getframe(2).f_globals.get("__name__") or ""
+    return name in _MACHINERY or name.startswith(("anyio.", "async_timeout."))
 
 
 class _Calling(asyncio.Task):
-    """The task of a call, that knows who cancels it. `stopped`: someone who wants it to end, not a TaskGroup or a
-    timeout at work inside it. `just_now`: in this turn of the loop, or in the one before."""
-    stopped = just_now = False
+    """The task of a call, that knows who cancels it. `stops`: the cancellations, not taken back, of someone who wants
+    it to end, not of a TaskGroup or a timeout at work inside it. `just_now`: one in this turn of the loop, or in the
+    one before."""
+    stops, just_now = 0, False
 
     def cancel(self, msg=None):
-        if not sys._getframe(1).f_globals.get("__name__", "").startswith(_MACHINERY):
-            self.stopped = self.just_now = True
+        ours = _by_machinery()
+        taken = super().cancel(msg)
+        if taken and not ours:   # a task that has ended refuses it
+            self.stops += 1
+            self.just_now = True
             loop = self.get_loop()
             loop.call_soon(loop.call_soon, self._later)
-        return super().cancel(msg)
+        return taken
+
+    def uncancel(self):
+        if not _by_machinery():
+            self.stops = max(self.stops - 1, 0)
+        return super().uncancel()
 
     def _later(self):
         self.just_now = False
@@ -115,6 +129,16 @@ async def _end_cancelled(cause: BaseException | None = None):
     raise asyncio.CancelledError() from cause
 
 
+def _as_it_came(response):
+    """A copy of the answer and of its usage, made before anything else can run: a transport may use the same objects
+    again for its next answer, also one of a request at work at the same time."""
+    if isinstance(response, Response):
+        response = copy.copy(response)
+        if isinstance(response.usage, Usage):   # what is not one is looked at later: it may not have a copy
+            response.usage = copy.copy(response.usage)
+    return response
+
+
 async def _in_scope(scope, work):
     with scope:
         return await work()
@@ -131,15 +155,17 @@ async def _call_apart(transport: Transport, spec: ModelSpec, secret: str, messag
       task ends, and spares a shielded cleanup, as that of the SDKs' connections: it cannot see a shield in another
       task, so the call has a scope of its own, and that one is cancelled;
     - what the transport writes in context variables is there for the caller;
-    - a transport that cancels its own task cancels the request."""
+    - a transport that cancels its own task cancels the request, whatever it makes of that cancellation."""
     clock = asyncio.timeout(spec.timeout)
+    answer = []   # kept here too: a task cancelled in its very last step loses what it returns
 
     async def call():
         error = None
         try:
             async with clock:
                 try:
-                    return await transport(spec, secret, messages, room)
+                    answer.append(_as_it_came(await transport(spec, secret, messages, room)))
+                    return answer[0]
                 except Exception as e:   # kept: a TimeoutError out of the block is the router's own
                     error = e
         except TimeoutError as e:
@@ -164,24 +190,22 @@ async def _call_apart(transport: Transport, spec: ModelSpec, secret: str, messag
         if var.get(calling) is not value:   # `calling`: a default that no variable holds
             var.set(value)
     error = None if calling.cancelled() else calling.exception()
-    if cancelled is not None or asyncio.current_task().cancelling() > before:   # or asked, and not delivered yet
-        if error is None and not calling.cancelled():
-            return calling.result(), True
+    # cancelled, or asked and not delivered yet, or the transport cancelled its own task and did not take it back
+    stopped = cancelled is not None or asyncio.current_task().cancelling() > before or calling.stops > 0
+    if answer:
+        return answer[0], stopped
+    if stopped:
         if cancelled is None:
             await _end_cancelled(error)
         raise cancelled from error
     if calling.cancelled():
         if clock.expired():   # and the count, too high, kept the timeout from saying so
             raise _TimedOut()
-        if calling.stopped and calling.cancelling():
-            raise asyncio.CancelledError()
         try:
             calling.result()
         except asyncio.CancelledError as e:
             raise _RaisedInside(e) from e
-    if error is not None:
-        raise error
-    return calling.result(), False
+    raise error
 
 
 async def _call(transport: Transport, spec: ModelSpec, secret: str, messages: list[dict], room: int, before: int):
@@ -201,7 +225,7 @@ async def _call(transport: Transport, spec: ModelSpec, secret: str, messages: li
     try:
         async with asyncio.timeout(spec.timeout):
             try:
-                response = await transport(spec, secret, messages, room)
+                response = _as_it_came(await transport(spec, secret, messages, room))
             except Exception as e:   # kept: a TimeoutError out of the block is the router's own
                 error = e
     except TimeoutError as e:
@@ -547,12 +571,16 @@ class Router:
                                                            error=f"transport returned {type(response).__name__}",
                                                            **failed))
                             break
-                        response = copy.copy(response)   # the transport's own object is left as it came
-                        if not isinstance(response.usage, Usage):
-                            log.warning("%s: response without usage; priced at %s", key,
-                                        "the cost it reported" if valid_reported(response.reported_cost) else "zero")
+                        known = valid_reported(response.reported_cost)
+                        if not has_usage(response):
+                            if not (known and isinstance(response.usage, Usage)):
+                                log.warning("%s: response without usage; priced at %s", key,
+                                            "the cost it reported" if known else "zero")
                             response.usage = Usage()
-                        response.usage, unread = readable(copy.copy(response.usage))
+                        # the mark of a usage left out stays in here, also when the transport filled it in later
+                        if type(response.usage) is Usage:   # a subclass never has it
+                            vars(response.usage).pop("_not_given", None)
+                        response.usage, unread = readable(response.usage)
                         if unread:
                             log.warning("%s: usage with no valid count for %s; read as zero", key, ", ".join(unread))
                         cost = cost_of(spec, response)

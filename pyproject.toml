@@ -1,18 +1,17 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "zerda-llm-router"
-version = "2.1.5"
+version = "2.1.6"
 description = "Route LLM calls across providers: fallback chains per role, spending caps, rate limits, a cost ledger."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "Daniel Accatino" }]
 requires-python = ">=3.11"
 dependencies = []
 classifiers = [
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Framework :: AsyncIO",
 ]
